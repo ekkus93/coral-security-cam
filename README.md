@@ -84,6 +84,11 @@ or when less than 300 MB would stay free on the disk. If that isn't enough, or t
 free space can't be measured, the clip ends early and the next visit tries again.
 Unknown free space never causes visits to be deleted.
 
+The camera also starts when its disk is completely full: the live view works, and
+the Watch page says that the storage can't be used. While nothing can be stored,
+visits aren't kept and don't send alerts. It checks every half minute whether
+writing works again, and then goes on by itself.
+
 ### Email alerts
 
 Alerts are sent through Gmail, which needs an app password
@@ -93,6 +98,10 @@ stored unencrypted on the board, so a separate Gmail account is safer.
 Without a connection, emails wait for up to two days. A waiting email is cancelled
 for good if the sender or recipients change, alerts or that kind of alert are
 switched off, or its visit is deleted. Correcting the app password keeps it.
+This works until the moment when Gmail gets the message.
+
+If the camera stopped before a clip was sent, the next start sends it. If it stops
+just while Gmail is taking an email, that one may come twice.
 
 ## If something goes wrong
 
@@ -101,6 +110,8 @@ of `journalctl -u coral-security-cam` tell what is wrong.
 
 - **A clip was cut off by a power cut:** the next start repairs it. The
   last seconds are lost, up to about half a minute.
+- **A clip stays at "saving the clip":** it couldn't be written or checked, so the
+  visit can't be deleted yet. Restarting the camera tries again.
 - **All passwords are forgotten:** `sudo coral-cam-user NAME` sets a new one.
 - **"users.json is damaged":** the camera doesn't start and leaves the file alone.
   Move it away, then create a login again:
@@ -114,3 +125,4 @@ of `journalctl -u coral-security-cam` tell what is wrong.
     (cd web && npm ci && npm run build)        # first, as the program contains the website
     cargo test --locked
     cargo clippy --locked --all-targets
+    scripts/test-full-disk.sh                  # on a small file system in memory
