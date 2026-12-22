@@ -92,7 +92,14 @@ fn squared_error(a: &[u8], b: &[u8]) -> u64 {
     a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2)).sum()
 }
 
+/// Playing them forwards and backwards takes at least two.
+fn enough(frames: &[Vec<u8>]) -> Result<()> {
+    if frames.len() < 2 { return Err(format!("the camera gave {} usable pictures, but this needs at least 2; is it connected and free?", frames.len()).into()) }
+    Ok(())
+}
+
 fn alone(frames: &[Vec<u8>], motion: Motion, small: bool, kbps: u32, complexity: Complexity) -> Result<()> {
+    enough(frames)?;
     const N: usize = 45;
     let (w, h) = if small { (W / 2, H / 2) } else { (W, H) };
     let mut enc = encoder(kbps, complexity)?;
@@ -260,6 +267,7 @@ fn main() -> Result<()> {
             })?;
         }
     }
+    enough(&frames)?;
     println!("H.264 ALONE, one thread, played as {FPS} fps ({} real frames)", frames.len());
     for motion in [Motion::Still, Motion::Person, Motion::Everything] {
         alone(&frames, motion, false, 2000, Complexity::Low)?;
@@ -286,9 +294,16 @@ mod tests {
             let stream = encs[n / CHUNK as usize % 2].encode(&slices(&p, W, H)).unwrap().to_vec();
             let d = dec.decode(&stream).unwrap().expect("a picture for every frame");
             let stride = d.strides().0;
-            let error: u64 = p[..W * H].chunks_exact(W).zip(d.y().chunks(stride)).map(|(a, b)| squared_error(a, &b[..W])).sum();
+            let error: u64 = p[..W * H].as_chunks::<W>().0.iter().zip(d.y().chunks(stride)).map(|(a, b)| squared_error(a, &b[..W])).sum();
             assert!(error / ((W * H) as u64) < 60, "frame {n} looks wrong: {}", error / ((W * H) as u64));
         }
+    }
+
+    #[test]
+    fn needs_two_pictures() {
+        let run = |n| alone(&vec![vec![128; W * H * 3 / 2]; n], Motion::Still, true, 2000, Complexity::Low);
+        for n in [0, 1] { assert!(run(n).unwrap_err().to_string().contains(&format!("{n} usable pictures"))) }
+        run(2).unwrap();
     }
 
     #[test]
