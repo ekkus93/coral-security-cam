@@ -9,6 +9,7 @@ use crate::{
     mail::{CLIP_SECONDS, Mail},
     mp4::{Mp4Writer, Sample, TIMESCALE, sample_from_annex_b},
     settings::Settings,
+    setup::Setup,
     sysinfo::temperature,
     visits::{Change, Count, Presence, Store, Visit, free_mb},
 };
@@ -55,6 +56,8 @@ pub struct Status {
     pub recording: bool,
     /// Visits are recorded now: switched on and within the schedule.
     pub armed: bool,
+    /// Not recording because of the guided setup.
+    pub paused: bool,
     /// Outside the schedule: when recording starts again.
     pub starts: Option<i64>,
     pub temperature: f64,
@@ -66,6 +69,7 @@ pub struct App {
     pub settings: RwLock<Settings>,
     pub store: Store,
     pub mail: Mail,
+    pub setup: Mutex<Setup>,
     pub data: PathBuf,
     pub status: watch::Sender<Status>,
     /// Newest live JPEG; only produced while someone is watching.
@@ -188,7 +192,9 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
         let now = now_ms();
         if count > 0 { last_seen.store(now, Relaxed) }
 
-        let armed = settings.armed && settings.schedule.active(now);
+        let paused = app.setup.lock().unwrap().observe(now, &found);
+        let planned = settings.armed && settings.schedule.active(now);
+        let armed = planned && !paused;
         let change = presence.update(now, count > 0, settings.empty_after);
         let finish = |v: &Visit| app.store.update(v.id, |s| { s.end = Some(presence.last_seen); s.people = v.people });
         if let Some((v, _)) = &visit && (change == Some(Change::Left) || !armed) {
@@ -230,7 +236,8 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
             s.people = people;
             s.recording = visit.is_some();
             s.armed = armed;
-            s.starts = if settings.armed && !armed { settings.schedule.next_start(now) } else { None };
+            s.paused = paused;
+            s.starts = if settings.armed && !planned { settings.schedule.next_start(now) } else { None };
             (s.temperature, s.free_mb) = (slow_values.1, slow_values.2);
         });
     }

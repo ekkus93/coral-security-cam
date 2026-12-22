@@ -6,6 +6,7 @@ pub mod mp4;
 pub mod pipeline;
 pub mod schedule;
 pub mod settings;
+pub mod setup;
 pub mod sysinfo;
 pub mod visits;
 pub mod web;

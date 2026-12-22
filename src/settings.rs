@@ -11,6 +11,12 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Zone { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 
+impl Zone {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        (self.x..self.x + self.w).contains(&x) && (self.y..self.y + self.h).contains(&y)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -39,6 +45,8 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub const MAX_ZONES: usize = 20;
+
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read(path) {
             Ok(b) => { let s: Self = serde_json::from_slice(&b)?; s.check()?; Ok(s) }
@@ -51,7 +59,7 @@ impl Settings {
         let zone_ok = |z: &Zone| [z.x, z.y, z.w, z.h].iter().all(|v| (0.0..=1.0).contains(v));
         if !(0.1..=0.95).contains(&self.threshold) { return Err("Threshold must be between 0.1 and 0.95".into()) }
         self.schedule.check()?;
-        if self.ignore.len() > 20 || !self.ignore.iter().all(zone_ok) { return Err("Bad ignore zone".into()) }
+        if self.ignore.len() > Self::MAX_ZONES || !self.ignore.iter().all(zone_ok) { return Err("Bad ignore zone".into()) }
         if !(5..=3600).contains(&self.empty_after) { return Err("Visit end must be between 5 and 3600 seconds".into()) }
         if !(10..=3600).contains(&self.max_clip) { return Err("Clip length must be between 10 and 3600 seconds".into()) }
         if !(100..=100_000).contains(&self.storage_mb) { return Err("Storage must be at least 100 MB".into()) }
@@ -62,7 +70,7 @@ impl Settings {
     pub fn ignores(&self, d: &Detection) -> bool {
         let [y0, x0, y1, x1] = d.bbox;
         let (x, y) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-        self.ignore.iter().any(|z| (z.x..z.x + z.w).contains(&x) && (z.y..z.y + z.h).contains(&y))
+        self.ignore.iter().any(|z| z.contains(x, y))
     }
 }
 

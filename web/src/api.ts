@@ -1,6 +1,6 @@
 export type Person = { score: number; bbox: [number, number, number, number]; ignored: boolean }
 export type Status = {
-  occupied: boolean; since: number; people: Person[]; recording: boolean; armed: boolean; starts: number | null
+  occupied: boolean; since: number; people: Person[]; recording: boolean; armed: boolean; starts: number | null; paused: boolean
   temperature: number; free_mb: number
 }
 export type Visit = { id: number; end: number | null; people: number; clip_seconds: number | null }
@@ -19,6 +19,12 @@ export type Email = {
   config: EmailConfig; has_password: boolean; waiting: number
   status: { last_sent: number | null; error: string | null }
 }
+
+export type SetupState =
+  | { phase: 'idle' }
+  | { phase: 'learning'; start: number; end: number; checks: number }
+  | { phase: 'done'; suggestion: { threshold: number; ignore: Zone[]; spots: number; highest: number; not_empty: boolean } }
+  | { phase: 'walk'; end: number }
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) { super(message) }

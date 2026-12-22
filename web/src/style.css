@@ -66,6 +66,11 @@ dialog video, dialog img { display: block; width: 100%; max-height: 70vh; margin
 .drawable { cursor: crosshair; touch-action: none; user-select: none; }
 .zone { position: absolute; border: 2px dashed #fff; background: rgb(20 24 26 / .55); }
 .zone button { position: absolute; top: 2px; left: 2px; padding: .1rem .5rem; font-size: .85rem; }
+.setup { max-width: 52rem; margin: 0 auto; display: grid; gap: .8rem; }
+.setup progress { width: 100%; height: .8rem; accent-color: var(--coral); }
+.setup select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--muted); border-radius: 6px; padding: .45rem .6rem; }
+.warning { border-left: 4px solid var(--bad); padding: .3rem .8rem; }
+.dot { position: absolute; width: 12px; height: 12px; margin: -6px; border-radius: 50%; background: #ff8a66; border: 1px solid #2a0f06; pointer-events: none; }
 .login { max-width: 20rem; margin: 18vh auto 0; padding: 1rem; display: grid; gap: .6rem; }
 .login h1 { font-size: 1.6rem; margin-bottom: .6rem; }
 @media (max-width: 34rem) { .hours div > label { width: 100%; } .hours div { padding-bottom: .4rem; } }

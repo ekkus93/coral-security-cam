@@ -76,6 +76,7 @@ fn run(data: PathBuf, tflite: String, model: String, listen: SocketAddr, camera:
         settings: Settings::load(&data.join("settings.json"))?.into(),
         store: Store::open(&data.join("visits"))?,
         mail: Mail::open(&data)?,
+        setup: Default::default(),
         status: watch::channel(Status::default()).0,
         live: watch::channel(Arc::default()).0,
         stop: Default::default(),

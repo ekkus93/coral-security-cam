@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { ApiError, api, message, onLoggedOut, type Status } from './api'
 import { Live } from './Live'
 import { EmailSettings } from './EmailSettings'
+import { SetupPage } from './Setup'
 import { SettingsPage } from './Settings'
 import { Visits } from './Visits'
 import './style.css'
@@ -33,7 +34,7 @@ function Login({ done }: { done: () => void }) {
 }
 
 function Camera() {
-  const [page, setPage] = useState<'watch' | 'settings'>('watch')
+  const [page, setPage] = useState<'watch' | 'settings' | 'setup'>('watch')
   const [status, setStatus] = useState<Status>()
   const [connected, setConnected] = useState(true)
   useEffect(() => {
@@ -53,12 +54,14 @@ function Camera() {
         <nav>
           <button aria-current={page === 'watch' ? 'page' : undefined} onClick={() => setPage('watch')}>Watch</button>
           <button aria-current={page === 'settings' ? 'page' : undefined} onClick={() => setPage('settings')}>Settings</button>
+          <button aria-current={page === 'setup' ? 'page' : undefined} onClick={() => setPage('setup')}>Set up</button>
           <button onClick={() => api('POST', 'logout').then(() => location.reload(), e => alert(message(e)))}>Log out</button>
         </nav>
       </header>
       {!connected && <p role="alert" className="banner">Connection to the camera lost. Trying again…</p>}
       {page === 'watch'
         ? <main className="watch"><Live status={status} connected={connected} /><Visits refresh={`${status?.recording}`} /></main>
+        : page === 'setup' ? <main><SetupPage status={status} finish={() => setPage('watch')} /></main>
         : <main><SettingsPage /><EmailSettings /></main>}
     </>
   )

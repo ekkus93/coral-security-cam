@@ -1,6 +1,6 @@
 //! HTTPS server: login, live view, visits, settings and the web interface.
 
-use crate::{Result, mail::Config, pipeline::App, settings::{Settings, write_atomic}};
+use crate::{Result, mail::Config, pipeline::{App, now_ms}, settings::{Settings, write_atomic}, setup::Setup};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json, Router,
@@ -107,6 +107,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/visits/{id}/{file}", get(visit_file))
         .route("/api/settings", get(|State(w): Shared| async move { Json(w.app.settings.read().unwrap().clone()) }).put(save_settings))
         .route("/api/email", get(|State(w): Shared| async move { Json(w.app.mail.view()) }).put(save_email))
+        .route("/api/setup", get(|State(w): Shared| async move { Json(w.app.setup.lock().unwrap().clone()) }).post(change_setup))
         .route("/api/email/test", post(test_email))
         .route_layer(middleware::from_fn_with_state(web.clone(), require_login));
     Router::new()
@@ -229,6 +230,23 @@ async fn save_settings(State(web): Shared, Json(new): Json<Settings>) -> Api<Jso
     Ok(Json(new))
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+enum SetupAction { Learn { minutes: u32, keep: bool }, Walk, Stop }
+
+async fn change_setup(State(web): Shared, Json(action): Json<SetupAction>) -> Api<Json<Setup>> {
+    let new = match action {
+        SetupAction::Learn { minutes, keep } => {
+            if !(1..=30).contains(&minutes) { return Err(ApiError(StatusCode::BAD_REQUEST, "Choose 1 to 30 minutes".into())) }
+            Setup::learn(now_ms(), minutes, if keep { web.app.settings.read().unwrap().ignore.clone() } else { vec![] })
+        }
+        SetupAction::Walk => Setup::walk(now_ms()),
+        SetupAction::Stop => Setup::Idle,
+    };
+    *web.app.setup.lock().unwrap() = new.clone();
+    Ok(Json(new))
+}
+
 async fn save_email(State(web): Shared, Json(new): Json<Config>) -> Api<Json<serde_json::Value>> {
     web.app.mail.save(new).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(web.app.mail.view()))
@@ -269,7 +287,7 @@ mod tests {
         store.add(Visit { id: 5, end: Some(9), people: 1, clip_seconds: Some(1.0) }).unwrap();
         std::fs::write(store.path(5).join("clip.mp4"), b"0123456789").unwrap();
         save_users(&data, &Users::from([("ann".into(), hash_password("correct horse").unwrap())])).unwrap();
-        let app = App { settings: Default::default(), store, mail: Mail::open(&data).unwrap(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, stop: Default::default() };
+        let app = App { settings: Default::default(), store, mail: Mail::open(&data).unwrap(), setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, stop: Default::default() };
         router(Arc::new(app))
     }
 
@@ -287,7 +305,7 @@ mod tests {
     async fn everything_private_needs_a_login() {
         let r = server("web-test-1");
         for (m, p) in [("GET", "/api/session"), ("GET", "/api/events"), ("GET", "/api/live.mjpg"), ("GET", "/api/visits"), ("GET", "/api/visits/5/clip.mp4"),
-            ("DELETE", "/api/visits/5"), ("GET", "/api/settings"), ("PUT", "/api/settings"), ("GET", "/api/email"), ("PUT", "/api/email"), ("POST", "/api/email/test"), ("POST", "/api/logout")] {
+            ("DELETE", "/api/visits/5"), ("GET", "/api/settings"), ("PUT", "/api/settings"), ("GET", "/api/email"), ("PUT", "/api/email"), ("GET", "/api/setup"), ("POST", "/api/setup"), ("POST", "/api/email/test"), ("POST", "/api/logout")] {
             assert_eq!(send(&r, m, p, "coral_session=00", HERE, "{}").await.status(), 401, "{m} {p}");
         }
     }
@@ -311,6 +329,12 @@ mod tests {
         assert_eq!(send(&r, "GET", "/api/visits/5/..%2f..%2fsettings.json", c, None, "").await.status(), 404);
         assert_eq!(send(&r, "PUT", "/api/settings", c, HERE, r#"{"threshold":7}"#).await.status(), 400);
         assert_eq!(send(&r, "PUT", "/api/settings", c, HERE, r#"{"threshold":0.5}"#).await.status(), 200);
+        assert_eq!(send(&r, "POST", "/api/setup", c, HERE, r#"{"action":"learn","minutes":99,"keep":true}"#).await.status(), 400);
+        for (action, phase) in [(r#"{"action":"learn","minutes":5,"keep":true}"#, "learning"), (r#"{"action":"walk"}"#, "walk"), (r#"{"action":"stop"}"#, "idle")] {
+            let state = send(&r, "POST", "/api/setup", c, HERE, action).await;
+            let state = axum::body::to_bytes(state.into_body(), 10_000).await.unwrap();
+            assert!(String::from_utf8_lossy(&state).contains(&format!(r#""phase":"{phase}""#)));
+        }
         let email = r#"{"enabled":true,"from":"a@gmail.com","to":["b@example.com"],"password":"topsecret"}"#;
         let saved = send(&r, "PUT", "/api/email", c, HERE, email).await;
         assert_eq!(saved.status(), 200);

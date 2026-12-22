@@ -5,7 +5,7 @@ import { ScheduleSettings } from './Schedule'
 
 const percent = (z: Zone) => ({ left: `${z.x * 100}%`, top: `${z.y * 100}%`, width: `${z.w * 100}%`, height: `${z.h * 100}%` })
 
-function Zones({ zones, change }: { zones: Zone[]; change: (z: Zone[]) => void }) {
+export function Zones({ zones, change }: { zones: Zone[]; change: (z: Zone[]) => void }) {
   const area = useRef<HTMLDivElement>(null)
   const start = useRef<{ x: number; y: number }>(undefined)
   const [draft, setDraft] = useState<Zone>()

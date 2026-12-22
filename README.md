@@ -29,3 +29,7 @@ Wi-Fi on port 8443. On the board:
 
 Settings and recordings are in `/var/lib/coral-security-cam`. Video is written
 only during visits, at most 500 MB in 24 hours unless changed in Settings.
+
+At a new location, open **Set up** on the website: the camera watches the empty
+room, suggests a sensitivity and areas to ignore, and lets you test them by
+walking around.
