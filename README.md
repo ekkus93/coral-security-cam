@@ -25,8 +25,15 @@ Wi-Fi on port 8443. On the board:
 
     # you can also change your own password on the website, under Settings
     sudo coral-cam-user NAME                   # add a login or change its password
-    sudo coral-cam-user --remove NAME
+    sudo coral-cam-user --remove NAME          # the last login can't be removed
     journalctl -u coral-security-cam           # messages (sudo not needed for mendel)
+
+Without internet, starting takes two minutes longer, because the camera first
+waits for the clock to be set. The installer waits for that too.
+
+After an update, reload open tabs of the website; saving settings from an old
+page is refused. Emails still waiting from a version before December 22, 2026 are
+dropped, as they don't say whom they were for.
 
 ### Opening it by name
 
@@ -43,9 +50,67 @@ The certificate contains the name the board had when it was made. After a rename
 delete `tls-cert.pem` and `tls-key.pem` in `/var/lib/coral-security-cam` and restart
 `coral-security-cam` to get a new one.
 
-Settings and recordings are in `/var/lib/coral-security-cam`. Video is written
-only during visits, at most 500 MB in 24 hours unless changed in Settings.
+## How it works
 
 At a new location, open **Set up** on the website: the camera watches the empty
 room, suggests a sensitivity and areas to ignore, and lets you test them by
 walking around.
+
+### Visits and clips
+
+A visit starts when someone is seen and ends when nobody has been seen for a
+while (30 seconds unless changed). Its clip starts 3 seconds earlier, pauses while
+nobody is in view, and never gets longer than the limit in Settings.
+
+Nothing is saved or emailed from times when recording is switched off, outside
+the recording hours or paused by the guided setup. The live view goes on. A visit
+ends when such a pause begins, and afterwards someone has to be seen again to
+start a new one. Recording hours are in the time zone shown next to them,
+wherever the browser is.
+
+The Watch page shows "Recording" only while video is being saved, and otherwise
+why it isn't.
+
+### Storage
+
+To spare the flash storage, video is only written during visits, at most 500 MB
+in 24 hours unless changed in Settings. Deleting clips doesn't make room for more:
+what counts is what was written. After that, visits get a picture but no clip.
+When updating from a version that didn't keep count, clips that were deleted
+before can't be included.
+
+The oldest visits are deleted when they need more than the space set for them,
+or when less than 300 MB would stay free on the disk. If that isn't enough, or the
+free space can't be measured, the clip ends early and the next visit tries again.
+Unknown free space never causes visits to be deleted.
+
+### Email alerts
+
+Alerts are sent through Gmail, which needs an app password
+(https://myaccount.google.com/apppasswords, only with 2-Step Verification). It is
+stored unencrypted on the board, so a separate Gmail account is safer.
+
+Without a connection, emails wait for up to two days. A waiting email is cancelled
+for good if the sender or recipients change, alerts or that kind of alert are
+switched off, or its visit is deleted. Correcting the app password keeps it.
+
+## If something goes wrong
+
+Settings, logins and recordings are in `/var/lib/coral-security-cam`; the messages
+of `journalctl -u coral-security-cam` tell what is wrong.
+
+- **A clip was cut off by a power cut:** the next start repairs it. The
+  last seconds are lost, up to about half a minute.
+- **All passwords are forgotten:** `sudo coral-cam-user NAME` sets a new one.
+- **"users.json is damaged":** the camera doesn't start and leaves the file alone.
+  Move it away, then create a login again:
+
+      sudo mv /var/lib/coral-security-cam/users.json ~/users.json.damaged
+      sudo coral-cam-user NAME
+      sudo systemctl start coral-security-cam    # in case it had given up
+
+## Checks
+
+    (cd web && npm ci && npm run build)        # first, as the program contains the website
+    cargo test --locked
+    cargo clippy --locked --all-targets
