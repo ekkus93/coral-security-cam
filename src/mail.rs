@@ -142,7 +142,9 @@ impl Mail {
             Err(e) => return Err(e.into()),
         };
         let mail = Self { data: data.into(), state: Mutex::new(State { config: config.clone(), status: Status::default(), retry: false }), changed: Condvar::new(), send };
-        let unknown = mail.tidy(&config)?;
+        // on a full or read-only disk the rest still works, and `cancel` runs
+        // again before each email
+        let unknown = mail.tidy(&config).unwrap_or_else(|e| { eprintln!("email: can't tidy up: {e}"); 0 });
         if unknown > 0 {
             let e = format!("{unknown} waiting emails weren't sent, because it isn't certain whom they were for");
             eprintln!("email: {e}");

@@ -3,7 +3,7 @@
 
 use crate::Result;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Ticks per second of all sample times.
@@ -127,14 +127,22 @@ impl Mp4Writer {
     }
 
     /// Writes a part made by `prepare`. If that fails, for example because the
-    /// disk is full, the clip stays as it was.
-    pub fn append(&mut self, part: Part) -> Result<()> {
-        if self.out.is_none() { self.out = Some(File::create(&self.path)?) }
-        let Some(out) = &mut self.out else { return Err("no clip file".into()) };
-        if let Err(e) = out.write_all(&part.bytes) {
-            out.set_len(self.len)?;
-            out.seek(SeekFrom::Start(self.len))?;
-            return Err(e.into());
+    /// disk is full, the clip stays as it was; also returns the bytes that
+    /// were written all the same.
+    pub fn append(&mut self, part: Part) -> std::result::Result<(), (u64, crate::Error)> {
+        if self.out.is_none() { self.out = Some(File::create(&self.path).map_err(|e| (0, e.into()))?) }
+        let Some(out) = &mut self.out else { return Err((0, "no clip file".into())) };
+        let mut written = 0;
+        while written < part.bytes.len() {
+            match out.write(&part.bytes[written..]) {
+                Ok(n) if n > 0 => written += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                r => {
+                    // `finish` tries this again
+                    let _ = out.set_len(self.len).and_then(|_| out.seek(SeekFrom::Start(self.len)));
+                    return Err((written as u64, r.err().unwrap_or_else(|| ErrorKind::WriteZero.into()).into()));
+                }
+            }
         }
         self.len += part.size();
         self.time += part.ticks;
@@ -144,13 +152,22 @@ impl Mp4Writer {
     }
 
     pub fn write_chunk(&mut self, samples: &[Sample], sets: &(Vec<u8>, Vec<u8>)) -> Result<()> {
-        self.append(self.prepare(samples, sets)?)
+        self.append(self.prepare(samples, sets)?).map_err(|e| e.1)
     }
 
-    /// Fills in the total length and syncs to disk. Returns seconds.
+    /// Everything from here on fails, as on a broken disk.
+    #[cfg(test)]
+    pub fn break_file(&mut self) { self.out = Some(File::open("/dev/null").unwrap()) }
+
+    /// Makes sure that what was written so far survives a power cut.
+    pub fn sync(&self) -> Result<()> { Ok(self.out.as_ref().map_or(Ok(()), File::sync_data)?) }
+
+    /// Fills in the total length and syncs to disk. Returns seconds. If this
+    /// fails, the clip needs `repair`.
     pub fn finish(mut self) -> Result<f64> {
         if let Some(out) = &mut self.out && self.time > 0 {
             let ms = (self.time * 1000 / TIMESCALE) as u32;
+            out.set_len(self.len)?;
             out.seek(SeekFrom::Start(self.duration_at))?;
             out.write_all(&ms.to_be_bytes())?;
             out.sync_all()?;
@@ -229,11 +246,12 @@ fn moof_ticks(b: &[u8]) -> Result<u64> {
 
 /// Cuts off a chunk that a power cut left half written and fills in the
 /// length. Returns that in seconds, or `None` if there is no complete chunk.
+/// Leaves a complete clip alone, so it can also be used as a check.
 pub fn repair(path: &Path) -> Result<Option<f64>> {
-    let mut f = File::options().read(true).write(true).open(path)?;
+    let mut f = File::open(path)?;
     let len = f.metadata()?.len();
     let (mut at, mut good, mut ticks, mut pending) = (0, 0, 0u64, 0u64);
-    let mut duration_at = None;
+    let (mut duration_at, mut noted) = (None, 0);
     while at + 8 <= len {
         f.seek(SeekFrom::Start(at))?;
         let mut head = [0; 8];
@@ -250,7 +268,10 @@ pub fn repair(path: &Path) -> Result<Option<f64>> {
             b"moov" if size < 1 << 20 => {
                 let mut b = vec![0; size as usize - 8];
                 f.read_exact(&mut b)?;
-                duration_at = b.windows(4).position(|w| w == b"mehd").map(|i| at + 8 + i as u64 + 8);
+                if let Some(i) = b.windows(4).position(|w| w == b"mehd") && let Some(ms) = b.get(i + 8..i + 12) {
+                    duration_at = Some(at + 8 + i as u64 + 8);
+                    noted = u32::from_be_bytes([ms[0], ms[1], ms[2], ms[3]]);
+                }
             }
             b"mdat" => { ticks += pending; pending = 0; good = at + size }
             _ => {}
@@ -258,12 +279,16 @@ pub fn repair(path: &Path) -> Result<Option<f64>> {
         at += size;
     }
     if ticks == 0 { return Ok(None) }
-    f.set_len(good)?;
-    if let Some(at) = duration_at {
-        f.seek(SeekFrom::Start(at))?;
-        f.write_all(&((ticks * 1000 / TIMESCALE) as u32).to_be_bytes())?;
+    let ms = (ticks * 1000 / TIMESCALE) as u32;
+    if good != len || noted != ms {
+        let mut f = File::options().write(true).open(path)?;
+        f.set_len(good)?;
+        if let Some(at) = duration_at {
+            f.seek(SeekFrom::Start(at))?;
+            f.write_all(&ms.to_be_bytes())?;
+        }
+        f.sync_all()?;
     }
-    f.sync_all()?;
     Ok(Some(ticks as f64 / TIMESCALE as f64))
 }
 

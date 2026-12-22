@@ -5,7 +5,7 @@
 //!   coral-security-cam check-gmail     (whether Gmail can be reached; sends nothing)
 //!   coral-security-cam run --data DIR --tflite LIB --model FILE [--listen 0.0.0.0:8443] [--camera /dev/video1]
 
-use coral_security_cam::{Result, gate::Gate, mail::{self, Mail}, pipeline::{self, App, Status}, settings::Settings, visits::Store, web};
+use coral_security_cam::{Result, mail, pipeline::{self, App}, web};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{env, fs, io::{self, Write}, process, thread};
-use tokio::sync::watch;
 
 fn main() {
     if let Err(e) = start() {
@@ -86,19 +85,7 @@ fn run(data: PathBuf, tflite: String, model: String, listen: SocketAddr, camera:
     return_memory();
     wait_for_clock();
     let tls = tls(&data)?;
-    let settings = Settings::load(&data.join("settings.json"))?;
-    let app = Arc::new(App {
-        gate: Gate::new(&settings),
-        settings: settings.into(),
-        store: Store::open(&data.join("visits"))?,
-        mail: Mail::open(&data)?,
-        setup: Default::default(),
-        status: watch::channel(Status::default()).0,
-        live: watch::channel(Arc::default()).0,
-        capture: Default::default(),
-        stop: Default::default(),
-        data,
-    });
+    let app = Arc::new(App::open(data)?);
     let router = web::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
     // if any part fails, stop everything; the service manager starts it again
     let mail_app = app.clone();

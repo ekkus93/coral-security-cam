@@ -280,6 +280,9 @@ async fn visit_file(State(web): Shared, Path((id, file)): Path<(i64, String)>, r
     if !matches!(file.as_str(), "snapshot.jpg" | "clip.mp4") {
         return Err(ApiError(StatusCode::NOT_FOUND, "No such file".into()));
     }
+    if file == "clip.mp4" && !web.app.store.has_clip(id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "This visit has no complete clip".into()));
+    }
     // ServeFile answers range requests, which video seeking needs
     Ok(ServeFile::new(web.app.store.path(id).join(file)).oneshot(req).await.map_err(internal)?.map(Body::new))
 }
