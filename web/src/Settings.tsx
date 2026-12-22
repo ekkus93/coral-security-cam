@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import { api, message, timezone, type Settings, type Zone } from './api'
+import { Row, Sureness, Switch } from './controls'
+import { Icon } from './Icon'
 import { LivePicture } from './Live'
 import { ScheduleSettings } from './Schedule'
 
@@ -15,7 +17,6 @@ export function Zones({ zones, change }: { zones: Zone[]; change: (z: Zone[]) =>
     return { x: clamp((e.clientX - r.left) / r.width), y: clamp((e.clientY - r.top) / r.height) }
   }
   return (
-    <>
       <div ref={area} className="picture drawable"
         onPointerDown={e => {
           if ((e.target as Element).closest('button')) return
@@ -37,13 +38,11 @@ export function Zones({ zones, change }: { zones: Zone[]; change: (z: Zone[]) =>
         <LivePicture />
         {zones.map((z, i) => (
           <div key={i} className="zone" style={percent(z)}>
-            <button type="button" aria-label={`Remove ignored area ${i + 1}`} onClick={() => change(zones.filter((_, j) => j !== i))}>Remove</button>
+            <button type="button" aria-label={`Remove ignored area ${i + 1}`} onClick={() => change(zones.filter((_, j) => j !== i))}><Icon name="close" /></button>
           </div>
         ))}
         {draft && <div className="zone" style={percent(draft)} />}
       </div>
-      <p className="quiet">Drag on the picture to mark an area. Anyone whose middle is inside it is ignored, so keep areas small.</p>
-    </>
   )
 }
 
@@ -53,37 +52,41 @@ export function SettingsPage() {
   useEffect(() => { api<Settings>('GET', 'settings').then(setS, e => setNote({ text: message(e), bad: true })) }, [])
   if (!s) return <p role="status">{note?.text ?? 'Loading…'}</p>
   const set = (change: Partial<Settings>) => { setS({ ...s, ...change }); setNote(undefined) }
-  const number = (key: 'empty_after' | 'max_clip' | 'daily_mb' | 'storage_mb', label: string, unit: string, min: number, max: number) => (
-    <label className="row">{label}
-      <span><input type="number" required min={min} max={max} value={Number.isNaN(s[key]) ? '' : s[key]}
-        onChange={e => set({ [key]: e.target.valueAsNumber })} /> {unit}</span>
-    </label>
+  const number = (key: 'empty_after' | 'max_clip' | 'daily_mb' | 'storage_mb', label: string, unit: string, min: number, max: number, help?: string) => (
+    <Row label={label} help={help}>
+      <input type="number" required min={min} max={max} value={Number.isNaN(s[key]) ? '' : s[key]}
+        onChange={e => set({ [key]: e.target.valueAsNumber })} /> <span className="unit">{unit}</span>
+    </Row>
   )
   return (
     <form className="settings" onSubmit={async e => {
       e.preventDefault()
       try { setS(await api<Settings>('PUT', 'settings', { ...s, schedule: { ...s.schedule, timezone } })); setNote({ text: 'Saved' }) } catch (e) { setNote({ text: message(e), bad: true }) }
     }}>
-      <h2>Settings</h2>
-      <label className="row">Record visits
-        <input type="checkbox" checked={s.armed} onChange={e => set({ armed: e.target.checked })} />
-      </label>
-      {s.armed && <ScheduleSettings schedule={s.schedule} change={schedule => set({ schedule })} />}
-      <label className="row">How sure to be that it's a person
-        <span><input type="range" min={0.1} max={0.95} step={0.05} value={s.threshold}
-          onChange={e => set({ threshold: e.target.valueAsNumber })} /> {Math.round(s.threshold * 100)}%</span>
-      </label>
-      <p className="quiet">Lower finds people further away. Higher gives fewer false alarms.</p>
-      {number('empty_after', 'A visit ends after nobody is seen for', 'seconds', 5, 3600)}
-      {number('max_clip', 'Longest clip per visit', 'seconds', 10, 3600)}
-      {number('daily_mb', 'Most video to record in 24 hours', 'MB', 0, 100000)}
-      <p className="quiet">Spares the camera's flash storage. After that, visits get a picture but no clip.</p>
-      {number('storage_mb', 'Space for visits', 'MB', 100, 100000)}
-      <p className="quiet">A clip takes about 15 MB per minute. When the space is full, the oldest visits are deleted.</p>
-      <h3>Ignored areas</h3>
-      <Zones zones={s.ignore} change={ignore => set({ ignore })} />
+      <h2>Recording</h2>
+      <div className="group">
+        <Row label="Record visits" help="When off, the live view and room status still work.">
+          <Switch checked={s.armed} change={armed => set({ armed })} />
+        </Row>
+        {s.armed && <ScheduleSettings schedule={s.schedule} change={schedule => set({ schedule })} />}
+        {number('empty_after', 'A visit ends after nobody is seen for', 'seconds', 5, 3600)}
+        {number('max_clip', 'Longest clip per visit', 'seconds', 10, 3600, 'A clip takes about 15 MB per minute.')}
+      </div>
+      <h2>Storage</h2>
+      <div className="group">
+        {number('daily_mb', 'Most video to record in 24 hours', 'MB', 0, 100000, "Spares the camera's flash storage. After that, visits get a picture but no clip.")}
+        {number('storage_mb', 'Space for visits', 'MB', 100, 100000, 'When it is full, the oldest visits are deleted.')}
+      </div>
+      <h2>Finding people</h2>
+      <div className="group">
+        <Sureness value={s.threshold} change={threshold => set({ threshold })} />
+        <div className="row tall">
+          <div className="text"><span>Ignored areas</span><small>Drag on the picture to mark an area. Anyone whose middle is inside it is ignored, so keep areas small.</small></div>
+          <Zones zones={s.ignore} change={ignore => set({ ignore })} />
+        </div>
+      </div>
       <div className="actions">
-        <button className="primary">Save</button>
+        <button className="primary">Save settings</button>
         <p role="status" className={note?.bad ? 'error' : ''}>{note?.text}</p>
       </div>
     </form>

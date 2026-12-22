@@ -1,4 +1,5 @@
 import type { Hours, Schedule } from './api'
+import { Row, Switch } from './controls'
 
 const NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 const text = (m: number) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
@@ -16,11 +17,11 @@ export function ScheduleSettings({ schedule, change }: { schedule: Schedule; cha
   )
   return (
     <>
-      <label className="row">Only at certain hours
-        <input type="checkbox" checked={schedule.enabled} onChange={e => change({ ...schedule, enabled: e.target.checked })} />
-      </label>
+      <Row label="Only at certain hours" help="Outside these hours, nothing is recorded or emailed.">
+        <Switch checked={schedule.enabled} change={enabled => change({ ...schedule, enabled })} />
+      </Row>
       {schedule.enabled && (
-        <fieldset className="hours" aria-label="Recording hours">
+        <fieldset className="hours row tall" aria-label="Recording hours">
           {schedule.days.map((d, i) => (
             <div key={i}>
               <label><input type="checkbox" checked={d.on} onChange={e => setDay(i, { on: e.target.checked })} />{NAMES[i]}</label>
@@ -30,8 +31,7 @@ export function ScheduleSettings({ schedule, change }: { schedule: Schedule; cha
               </> : <span className="quiet">Not recorded</span>}
             </div>
           ))}
-          <div><button type="button" onClick={() => change({ ...schedule, days: schedule.days.map(() => ({ ...schedule.days[0]! })) })}>Copy Monday to every day</button></div>
-          <p className="quiet">Outside these hours the live view and room status still work, but nothing is recorded or emailed.</p>
+          <div><button type="button" className="tonal" onClick={() => change({ ...schedule, days: schedule.days.map(() => ({ ...schedule.days[0]! })) })}>Copy Monday to every day</button></div>
         </fieldset>
       )}
     </>

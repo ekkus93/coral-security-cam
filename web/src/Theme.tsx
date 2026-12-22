@@ -1,30 +1,27 @@
 import { useState } from 'react'
+import { Icon } from './Icon'
 
-type Theme = 'auto' | 'light' | 'dark'
+const THEMES = ['auto', 'light', 'dark'] as const
+type Theme = (typeof THEMES)[number]
+const NAMES = { auto: 'Auto', light: 'Light', dark: 'Dark' }
 const KEY = 'theme'
 
 function stored(): Theme {
-  try {
-    const t = localStorage.getItem(KEY)
-    return t === 'light' || t === 'dark' ? t : 'auto'
-  } catch { return 'auto' } // storage can be blocked
+  try { return THEMES.find(t => t === localStorage.getItem(KEY)) ?? 'auto' } catch { return 'auto' } // storage can be blocked
 }
 
-/** All colours use light-dark(), which follows this property. */
+/** All colors use light-dark(), which follows this property. */
 const apply = (t: Theme) => { document.documentElement.style.colorScheme = t === 'auto' ? '' : t }
 apply(stored())
 
-export function ThemeChoice() {
+/** Steps through automatic, light and dark. */
+export function ThemeButton() {
   const [theme, setTheme] = useState(stored)
   return (
-    <select aria-label="Color theme" className="theme" value={theme} onChange={e => {
-      const t = e.target.value as Theme
+    <button type="button" className="destination" aria-label={`Color theme: ${NAMES[theme]}`} title="Change the color theme" onClick={() => {
+      const t = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length]!
       setTheme(t); apply(t)
       try { localStorage.setItem(KEY, t) } catch { /* lasts until the page is closed */ }
-    }}>
-      <option value="auto">Auto</option>
-      <option value="light">Light</option>
-      <option value="dark">Dark</option>
-    </select>
+    }}><span className="pill"><Icon name={theme} /></span>{NAMES[theme]}</button>
   )
 }

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Row, Switch } from './controls'
 import { api, clock, day, message, timezone, type Email, type EmailConfig } from './api'
 
 export function EmailSettings() {
@@ -32,41 +33,42 @@ export function EmailSettings() {
       })
     }}>
       <h2>Email alerts</h2>
-      <label className="row">Email me when someone arrives
-        <input type="checkbox" checked={c.enabled} onChange={e => set({ enabled: e.target.checked })} />
-      </label>
-      <label className="row">Gmail address to send from
-        <input type="email" autoComplete="off" required={c.enabled} value={c.from} onChange={e => set({ from: e.target.value })} />
-      </label>
-      <label className="row">Gmail app password
-        <input type="password" autoComplete="new-password" required={c.enabled && !email.has_password}
-          placeholder={email.has_password ? 'Saved. Leave empty to keep it.' : ''}
-          value={password} onChange={e => { setPassword(e.target.value); edited() }} />
-      </label>
-      <p className="quiet">
-        Not your normal password. Turn on 2-Step Verification for that Google account, then{' '}
-        <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noreferrer">create an app password</a>.
-        It stays on the camera and is never shown again.
-      </p>
-      <label className="row">Send to
-        <input type="text" inputMode="email" autoCapitalize="none" required={c.enabled} value={to} onChange={e => { setTo(e.target.value); edited() }} />
-      </label>
-      <p className="quiet">Separate several addresses with commas. They receive pictures of the people in the room.</p>
-      <label className="row">Also send the first 30 seconds of the clip
-        <input type="checkbox" checked={c.clip} onChange={e => set({ clip: e.target.checked })} />
-      </label>
-      <label className="row">Wait between alerts
-        <span><input type="number" required min={0} max={1440} value={Number.isNaN(c.gap) ? '' : c.gap}
-          onChange={e => set({ gap: e.target.valueAsNumber })} /> minutes</span>
-      </label>
-      <p className="quiet">Alerts are only sent while visits are being recorded.</p>
+      <div className="group">
+        <Row label="Email me when someone arrives" help="Only while visits are being recorded.">
+          <Switch checked={c.enabled} change={enabled => set({ enabled })} />
+        </Row>
+        <div className="row tall">
+          <label className="field">Gmail address to send from
+            <input type="email" autoComplete="off" required={c.enabled} value={c.from} onChange={e => set({ from: e.target.value })} />
+          </label>
+          <label className="field">Gmail app password
+            <input type="password" autoComplete="new-password" required={c.enabled && !email.has_password}
+              placeholder={email.has_password ? 'Saved. Leave empty to keep it.' : ''}
+              value={password} onChange={e => { setPassword(e.target.value); edited() }} />
+          </label>
+          <small>
+            Not your normal password. Turn on 2-Step Verification for that Google account, then{' '}
+            <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noreferrer">create an app password</a>.
+            It stays on the camera and is never shown again.
+          </small>
+          <label className="field">Send to
+            <input type="text" inputMode="email" autoCapitalize="none" required={c.enabled} value={to} onChange={e => { setTo(e.target.value); edited() }} />
+          </label>
+          <small>Separate several addresses with commas. They receive pictures of the people in the room.</small>
+        </div>
+        <Row label="Also send the first 30 seconds of the clip"><Switch checked={c.clip} change={clip => set({ clip })} /></Row>
+        <Row label="Wait between alerts">
+          <input type="number" required min={0} max={1440} value={Number.isNaN(c.gap) ? '' : c.gap}
+            onChange={e => set({ gap: e.target.valueAsNumber })} /> <span className="unit">minutes</span>
+        </Row>
+      </div>
       {error && <p className="error">Last problem: {error}</p>}
       {(last_sent || email.waiting > 0) && <p className="quiet">
         {last_sent ? `Last alert sent ${day(last_sent)}, ${clock(last_sent)}. ` : ''}
         {email.waiting > 0 && `Waiting to be sent: ${email.waiting}.`}
       </p>}
       <div className="actions">
-        <button className="primary" disabled={busy}>Save</button>
+        <button className="primary" disabled={busy}>Save email alerts</button>
         <button type="button" disabled={busy || changed || !email.has_password}
           onClick={() => run(async () => { await api('POST', 'email/test'); return 'Test email sent' })}>Send test email</button>
         <p role="status" className={note?.bad ? 'error' : ''}>{busy ? 'One moment…' : note?.text}</p>

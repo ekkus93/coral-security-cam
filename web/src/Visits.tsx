@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { Icon } from './Icon'
 import { api, clock, day, message, people, span, type Visit } from './api'
 
 function Player({ visit, close, deleted }: { visit: Visit; close: () => void; deleted: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [error, setError] = useState('')
+  const [asking, setAsking] = useState(false)
   useEffect(() => { dialog.current?.showModal() }, [])
   const base = `/api/visits/${visit.id}`
   const name = new Date(visit.id).toISOString().slice(0, 19).replaceAll(':', '-')
   return (
     <dialog ref={dialog} onClose={close} aria-labelledby="visit-title">
-      <h2 id="visit-title">{day(visit.id)}, {clock(visit.id)}</h2>
+      <div className="heading">
+        <h2 id="visit-title">{day(visit.id)}, {clock(visit.id)}</h2>
+        <button className="round" aria-label="Close" onClick={() => dialog.current?.close()}><Icon name="close" /></button>
+      </div>
       {visit.clip_seconds
         ? <video src={`${base}/clip.mp4`} poster={`${base}/snapshot.jpg`} controls autoPlay muted playsInline
             onError={() => setError("This browser can't play the clip. Try downloading it.")} />
@@ -19,14 +24,20 @@ function Player({ visit, close, deleted }: { visit: Visit; close: () => void; de
         {visit.clip_seconds ? `. Clip: ${span(visit.clip_seconds * 1000)}` : visit.end ? '. No clip.' : '. The clip appears when the visit ends.'}
       </p>
       <p role="alert" className="error">{error}</p>
-      <div className="actions">
-        {visit.clip_seconds && <a className="button" href={`${base}/clip.mp4`} download={`visit-${name}.mp4`}>Download clip</a>}
-        {visit.end && <button className="danger" onClick={async () => {
-          if (!confirm('Delete this visit and its clip?')) return
-          try { await api('DELETE', `visits/${visit.id}`); deleted() } catch (e) { setError(message(e)) }
-        }}>Delete</button>}
-        <button onClick={() => dialog.current?.close()}>Close</button>
-      </div>
+      {asking ? (
+        <div className="actions">
+          <p>Delete this visit and its clip for good?</p>
+          <button className="danger" autoFocus onClick={async () => {
+            try { await api('DELETE', `visits/${visit.id}`); deleted() } catch (e) { setError(message(e)); setAsking(false) }
+          }}>Delete visit</button>
+          <button onClick={() => setAsking(false)}>Keep it</button>
+        </div>
+      ) : (
+        <div className="actions">
+          {visit.clip_seconds && <a className="button tonal" href={`${base}/clip.mp4`} download={`visit-${name}.mp4`}><Icon name="download" />Download clip</a>}
+          {visit.end && <button onClick={() => setAsking(true)}><Icon name="delete" />Delete</button>}
+        </div>
+      )}
     </dialog>
   )
 }
@@ -50,7 +61,7 @@ export function Visits({ refresh }: { refresh: string }) {
       {[...days].map(([name, list]) => (
         <div key={name}>
           <h3>{name}</h3>
-          <ul>
+          <ul className="group">
             {list.map(v => (
               <li key={v.id}>
                 <button onClick={() => setOpen(v.id)}>

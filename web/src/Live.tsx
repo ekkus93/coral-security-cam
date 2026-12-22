@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Icon, type IconName } from './Icon'
 import { people, soon, span, type Person, type Status } from './api'
 
 /** Live picture. A new address after each reconnect makes the browser load it again. */
@@ -32,23 +33,32 @@ export function Live({ status, connected }: { status?: Status; connected: boolea
   const [now, setNow] = useState(Date.now())
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t) }, [])
   const counted = status?.people.filter(p => !p.ignored).length ?? 0
+  const [icon, note]: [IconName | undefined, string] = !status ? [undefined, '']
+    : status.recording ? [undefined, 'Recording']
+    : status.paused ? ['pause', 'Paused for setup']
+    : status.armed ? ['check', 'Ready to record']
+    : status.starts ? ['schedule', `Starts ${soon(status.starts)}`]
+    : ['pause', 'Recording is off']
   return (
     <section aria-label="Live view">
-      <div className={'state' + (status?.occupied ? ' occupied' : '')}>
-        <p className="room" role="status">{!status ? 'Connecting…' : status.occupied ? 'Occupied' : 'Empty'}</p>
-        {status && <p>
-          {status.occupied && counted > 0 && `${people(counted)} in view, `}
-          for {span(now - status.since)}
-        </p>}
-        {status && <p className={status.recording ? 'recording' : 'quiet'}>
-          {status.recording ? 'Recording' : status.paused ? 'Recording paused for setup' : status.armed ? 'Ready to record' : status.starts ? `Recording starts ${soon(status.starts)}` : 'Recording is off'}
-        </p>}
+      <div className={'window' + (status?.occupied ? ' occupied' : '')}>
+        <div className="state">
+          <p className="room" role="status">{!status ? 'Connecting…' : status.occupied ? 'Occupied' : 'Empty'}</p>
+          {status && <p className="since">
+            {status.occupied && counted > 0 && `${people(counted)} in view, `}
+            for {span(now - status.since)}
+          </p>}
+          {status && <p className={'chip' + (status.recording ? ' recording' : '')}>{icon && <Icon name={icon} />}{note}</p>}
+        </div>
+        <div className="picture">
+          <LivePicture connected={connected} />
+          <Boxes people={status?.people} />
+        </div>
       </div>
-      <div className="picture">
-        <LivePicture connected={connected} />
-        <Boxes people={status?.people} />
-      </div>
-      {status && <p className="quiet">Camera {Math.round(status.temperature)} °C, {(status.free_mb / 1024).toFixed(1)} GB free</p>}
+      {status && <p className="health">
+        <span><Icon name="heat" />Camera at {Math.round(status.temperature)} °C</span>
+        <span><Icon name="disk" />{(status.free_mb / 1024).toFixed(1)} GB free</span>
+      </p>}
     </section>
   )
 }
