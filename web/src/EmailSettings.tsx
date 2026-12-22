@@ -58,7 +58,10 @@ export function EmailSettings({ describe }: { describe: (text: string) => void }
           <small>Separate several addresses with commas. They receive pictures of the people in the room.</small>
         </div>
         <Row label="Also send the first 30 seconds of the clip"><Switch checked={c.clip} change={clip => set({ clip })} /></Row>
-        <Row label="Wait between alerts">
+        <Row label="Also when another person comes in" help="Sent when more people than before stay in view for 10 seconds.">
+          <Switch checked={c.more} change={more => set({ more })} />
+        </Row>
+        <Row label="Wait between alerts" help="Counts from one visit to the next. Another person coming in is always reported.">
           <input type="number" required min={0} max={1440} value={Number.isNaN(c.gap) ? '' : c.gap}
             onChange={e => set({ gap: e.target.valueAsNumber })} /> <span className="unit">minutes</span>
         </Row>

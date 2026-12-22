@@ -161,6 +161,48 @@ impl Count {
     }
 }
 
+/// More people must be in view for this long before it counts.
+const MORE_MS: i64 = 10_000;
+/// People who arrive together aren't always seen at once.
+const TOGETHER_MS: i64 = 10_000;
+/// Someone back in view within this time isn't new.
+const FORGET_MS: i64 = 5 * 60_000;
+
+/// Notices when more people come into an occupied room.
+#[derive(Debug)]
+pub struct Crowd {
+    start: i64,
+    /// People already known about.
+    known: usize,
+    /// Since when there are more than that, and the lowest number since.
+    more: Option<(i64, usize)>,
+    /// Since when there are fewer, and the highest number since.
+    fewer: Option<(i64, usize)>,
+}
+
+impl Crowd {
+    pub fn new(now: i64, count: usize) -> Self { Self { start: now, known: count.max(1), more: None, fewer: None } }
+
+    /// The number of people, once when it has grown.
+    pub fn update(&mut self, now: i64, count: usize) -> Option<usize> {
+        if count > self.known {
+            self.fewer = None;
+            if now - self.start < TOGETHER_MS { self.known = count; return None }
+            let (since, lowest) = self.more.map_or((now, count), |(t, n)| (t, n.min(count)));
+            self.more = Some((since, lowest));
+            if now - since < MORE_MS { return None }
+            (self.known, self.more) = (lowest, None);
+            return Some(lowest);
+        }
+        self.more = None;
+        if count == self.known { self.fewer = None; return None }
+        let (since, highest) = self.fewer.map_or((now, count), |(t, n)| (t, n.max(count)));
+        self.fewer = Some((since, highest));
+        if now - since >= FORGET_MS { (self.known, self.fewer) = (highest.max(1), None) }
+        None
+    }
+}
+
 pub fn free_mb(dir: &Path) -> u64 {
     let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return 0 };
     // SAFETY: statvfs fills the struct on success; the path is a C string.
@@ -199,6 +241,26 @@ mod tests {
         assert_eq!(run(1, 15), 1);
         assert_eq!(run(2, 7), 1);
         assert_eq!(run(2, 1), 2);
+    }
+
+    #[test]
+    fn notices_more_people() {
+        let mut c = Crowd::new(0, 1);
+        // feeds one number for some seconds; returns what was reported
+        let mut now = 0;
+        let mut run = |n, seconds: i64| (0..seconds * 5).filter_map(|_| { now += 200; c.update(now, n) }).collect::<Vec<_>>();
+        assert!(run(2, 5).is_empty(), "came in together");
+        assert!(run(2, 60).is_empty());
+        assert!(run(3, 8).is_empty() && run(2, 1).is_empty() && run(3, 8).is_empty(), "too short");
+        assert_eq!(run(3, 30), [3]);
+        assert!(run(1, 200).is_empty() && run(3, 60).is_empty(), "back after a short time");
+        assert!(run(1, 301).is_empty());
+        assert_eq!(run(2, 30), [2], "one of them left long ago");
+        // the lower number counts if it changes meanwhile
+        assert!(run(4, 5).is_empty());
+        assert_eq!(run(3, 6), [3]);
+        assert_eq!(run(4, 11), [4]);
+        assert!(run(0, 400).is_empty() && run(1, 60).is_empty(), "the visit reports the first person");
     }
 
     #[test]

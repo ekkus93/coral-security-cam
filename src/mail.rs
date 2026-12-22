@@ -30,6 +30,8 @@ pub struct Config {
     pub to: Vec<String>,
     /// Also send the first seconds of the clip.
     pub clip: bool,
+    /// Also tell when more people come in during a visit.
+    pub more: bool,
     /// Minutes between two visits that are both reported.
     pub gap: u32,
     /// Time zone for times in emails, such as America/Los_Angeles.
@@ -41,7 +43,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, from: String::new(), to: vec![], clip: true, gap: 15, timezone: "UTC".into(), password: String::new() }
+        Self { enabled: false, from: String::new(), to: vec![], clip: true, more: true, gap: 15, timezone: "UTC".into(), password: String::new() }
     }
 }
 
@@ -62,7 +64,7 @@ impl Config {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Kind { Arrival, Clip }
+enum Kind { Arrival, Clip, /** Number of people. */ More(usize) }
 
 #[derive(Debug, Clone, Default, Serialize)]
 struct Status { last_sent: Option<i64>, error: Option<String> }
@@ -80,7 +82,8 @@ type Send = Box<dyn Fn(&Config, &Message) -> std::result::Result<(), Failure> + 
 struct State { config: Config, status: Status, retry: bool }
 
 pub struct Mail {
-    /// `email.json`, and `outbox/` with one empty file per waiting email.
+    /// `email.json`, and `outbox/` with one file per waiting email: empty,
+    /// or the picture if more people came in.
     data: PathBuf,
     state: Mutex<State>,
     changed: Condvar,
@@ -144,21 +147,30 @@ impl Mail {
         // a last alert in the future means that the clock was wrong
         if (0..i64::from(s.config.gap) * 60_000).contains(&(visit - last)) { return Ok(()) }
         write_atomic(&last_file, visit.to_string().as_bytes())?;
-        self.queue(visit, Kind::Arrival)
+        self.queue(visit, Kind::Arrival, b"")
     }
 
     /// The first seconds of a visit's clip are on disk.
     pub fn clip_ready(&self, visit: i64) -> Result<()> {
         let s = self.state.lock().unwrap();
         let reported = fs::read_to_string(self.data.join("last-alert")).is_ok_and(|t| t.trim() == visit.to_string());
-        if s.config.enabled && s.config.clip && reported { self.queue(visit, Kind::Clip)? }
+        if s.config.enabled && s.config.clip && reported { self.queue(visit, Kind::Clip, b"")? }
         Ok(())
     }
 
-    fn queue(&self, visit: i64, kind: Kind) -> Result<()> {
+    pub fn wants_more(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.config.enabled && s.config.more
+    }
+
+    /// More people came in at `at`. The gap between visits doesn't matter here.
+    pub fn more(&self, at: i64, people: usize, jpeg: &[u8]) -> Result<()> { self.queue(at, Kind::More(people), jpeg) }
+
+    /// `at` is the start of the visit, or the time when more people came in.
+    fn queue(&self, at: i64, kind: Kind, content: &[u8]) -> Result<()> {
         // a and b sort the arrival before the clip
-        let name = match kind { Kind::Arrival => format!("{visit}-a"), Kind::Clip => format!("{visit}-b") };
-        write_atomic(&self.data.join("outbox").join(name), b"")?;
+        let name = match kind { Kind::Arrival => format!("{at}-a"), Kind::Clip => format!("{at}-b"), Kind::More(n) => format!("{at}-c{n}") };
+        write_atomic(&self.data.join("outbox").join(name), content)?;
         self.changed.notify_all();
         Ok(())
     }
@@ -167,7 +179,7 @@ impl Mail {
         let mut all: Vec<_> = fs::read_dir(self.data.join("outbox")).into_iter().flatten().flatten().filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let (visit, kind) = name.split_once('-')?;
-            let kind = match kind { "a" => Kind::Arrival, "b" => Kind::Clip, _ => return None };
+            let kind = match kind { "a" => Kind::Arrival, "b" => Kind::Clip, k => Kind::More(k.strip_prefix('c')?.parse().ok()?) };
             Some((visit.parse().ok()?, kind, e.path()))
         }).collect();
         all.sort_by(|a, b| a.2.cmp(&b.2));
@@ -211,7 +223,7 @@ impl Mail {
         }
         let dir = self.data.join("visits").join(visit.to_string());
         // the visit may have been deleted meanwhile
-        let message = match alert(&config, visit, kind, &dir)? {
+        let message = match alert(&config, visit, kind, &dir, &file)? {
             Some(m) => m,
             None => { fs::remove_file(file)?; return Ok(true) }
         };
@@ -239,12 +251,16 @@ fn retry_after(failures: u32) -> Duration {
     Duration::from_secs(60 * (1 << failures.saturating_sub(1).min(5)).min(30))
 }
 
-fn alert(config: &Config, visit: i64, kind: Kind, dir: &Path) -> Result<Option<Message>> {
+fn alert(config: &Config, visit: i64, kind: Kind, dir: &Path, queued: &Path) -> Result<Option<Message>> {
     let zone = jiff::tz::TimeZone::get(&config.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
     let time = jiff::Timestamp::from_millisecond(visit)?.to_zoned_datetime(zone);
     let day = time.strftime("%A, %B %-d at %-I:%M %p");
     let file = time.strftime("%Y-%m-%d-%H%M%S");
     let (subject, text, attachment) = match kind {
+        Kind::More(people) => {
+            let jpeg = fs::read(queued)?;
+            (&*format!("Another person came in, {people} people now"), format!("Your room camera saw {people} people on {day}."), Attachment::new(format!("{file}.jpg")).body(jpeg, ContentType::parse("image/jpeg")?))
+        }
         Kind::Arrival => {
             let Ok(jpeg) = fs::read(dir.join("snapshot.jpg")) else { return Ok(None) };
             ("Someone is in the room", format!("Your room camera saw someone on {day}."), Attachment::new(format!("{file}.jpg")).body(jpeg, ContentType::parse("image/jpeg")?))
@@ -370,8 +386,29 @@ mod tests {
         for id in [T, T + 1] { visit(&data, id); m.arrived(id).unwrap(); }
         while m.send_next(T + 9000).unwrap() {}
         assert_eq!(sent.lock().unwrap().len(), 1);
-        m.queue(T, Kind::Arrival).unwrap();
+        m.queue(T, Kind::Arrival, b"").unwrap();
         assert!(m.send_next(T + GIVE_UP_MS + 1).unwrap() && m.waiting().is_empty());
+    }
+
+    #[test]
+    fn tells_about_more_people() {
+        let (m, sent, data) = mail("mail-test-4", vec![Failure::Later("offline".into())]);
+        assert!(!m.wants_more());
+        m.save(config()).unwrap();
+        assert!(m.wants_more());
+        visit(&data, T);
+        m.arrived(T).unwrap();
+        m.more(T + 60_000, 2, b"second").unwrap();
+        assert_eq!(m.waiting().iter().map(|w| w.1).collect::<Vec<_>>(), [Kind::Arrival, Kind::More(2)]);
+        assert!(m.send_next(T + 70_000).is_err());
+        // both are still there after a restart
+        let m = Mail::with_sender(&data, m.send).unwrap();
+        while m.send_next(T + 70_000).unwrap() {}
+        let sent = sent.lock().unwrap();
+        assert!(sent.len() == 2 && m.waiting().is_empty());
+        assert!(sent[0].contains("Someone is in the room") && sent[1].contains("Another person came in, 2 people now, 4:20 AM"), "{}", sent[1]);
+        m.save(Config { more: false, ..config() }).unwrap();
+        assert!(!m.wants_more());
     }
 
     #[test]

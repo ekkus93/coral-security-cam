@@ -11,7 +11,7 @@ use crate::{
     settings::Settings,
     setup::Setup,
     sysinfo::temperature,
-    visits::{Change, Count, Presence, Store, Visit, free_mb},
+    visits::{Change, Count, Crowd, Presence, Store, Visit, free_mb},
 };
 use openh264::{
     OpenH264API,
@@ -178,6 +178,7 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
     let mut steady = Count::default();
     // the running visit and the best snapshot score so far
     let mut visit: Option<(Visit, f32)> = None;
+    let mut crowd = Crowd::new(0, 0);
     let mut slow_values = (Instant::now() - Duration::from_secs(60), 0.0, 0);
     let mut last_save = Instant::now();
     for f in frames {
@@ -192,7 +193,9 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
         let now = now_ms();
         if count > 0 { last_seen.store(now, Relaxed) }
 
-        let paused = app.setup.lock().unwrap().observe(now, &found);
+        // people who are too small anyway don't need an ignored area
+        let large: Vec<_> = found.iter().filter(|d| !settings.too_small(d)).cloned().collect();
+        let paused = app.setup.lock().unwrap().observe(now, &large);
         let planned = settings.armed && settings.schedule.active(now);
         let armed = planned && !paused;
         let change = presence.update(now, count > 0, settings.empty_after);
@@ -209,6 +212,7 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
             app.store.add(v.clone())?;
             app.mail.arrived(v.id)?;
             record.send(Record::Start(v.id))?;
+            crowd = Crowd::new(now, v.people);
             visit = Some((v, 0.0));
         }
         if let Some((v, best_so_far)) = &mut visit {
@@ -216,6 +220,9 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
             if best > *best_so_far && now - v.id < 10_000 {
                 *best_so_far = best;
                 std::fs::write(app.store.path(v.id).join("snapshot.jpg"), enc.encode(&f.data, WIDTH, HEIGHT)?)?;
+            }
+            if let Some(people) = crowd.update(now, steady_count) && app.mail.wants_more() {
+                app.mail.more(now, people, &enc.encode(&f.data, WIDTH, HEIGHT)?)?;
             }
             let more = steady_count > v.people;
             v.people = v.people.max(steady_count);

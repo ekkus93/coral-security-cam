@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from 'react'
 import { api, message, timezone, type Settings, type Zone } from './api'
-import { Row, Sureness, Switch } from './controls'
+import { Row, SmallestPerson, Sureness, Switch } from './controls'
 import { EmailSettings } from './EmailSettings'
 import { Icon, type IconName } from './Icon'
 import { PasswordSettings } from './Password'
@@ -53,7 +53,7 @@ type Section = 'recording' | 'storage' | 'people' | 'email' | 'password'
 const FIELDS = {
   recording: ['armed', 'schedule', 'empty_after', 'max_clip'],
   storage: ['daily_mb', 'storage_mb'],
-  people: ['threshold', 'ignore'],
+  people: ['threshold', 'min_size', 'ignore'],
 } as const satisfies Partial<Record<Section, readonly (keyof Settings)[]>>
 type Saved = keyof typeof FIELDS
 
@@ -146,6 +146,7 @@ export function SettingsPage({ section, open }: { section: string; open: (sectio
         </>)}
         {current?.id === 'people' && form('people', <>
           <Sureness value={s.threshold} change={threshold => set({ threshold })} />
+          <SmallestPerson value={s.min_size} change={min_size => set({ min_size })} />
           <div className="row tall">
             <div className="text"><span>Ignored areas</span><small>Drag on the picture to mark an area. Anyone whose middle is inside it is ignored, so keep areas small.</small></div>
             <Zones zones={s.ignore} change={ignore => set({ ignore })} />

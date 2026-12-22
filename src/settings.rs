@@ -28,6 +28,8 @@ pub struct Settings {
     pub threshold: f32,
     /// People whose centre is in one of these are ignored.
     pub ignore: Vec<Zone>,
+    /// People less tall than this part of the picture are ignored: they are far away.
+    pub min_size: f32,
     /// Seconds without anyone before a visit is over.
     pub empty_after: u32,
     /// Longest clip per visit in seconds.
@@ -40,7 +42,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { armed: true, schedule: Schedule::default(), threshold: 0.5, ignore: vec![], empty_after: 30, max_clip: 60, daily_mb: 500, storage_mb: 1000 }
+        Self { armed: true, schedule: Schedule::default(), threshold: 0.5, ignore: vec![], min_size: 0.0, empty_after: 30, max_clip: 60, daily_mb: 500, storage_mb: 1000 }
     }
 }
 
@@ -58,6 +60,7 @@ impl Settings {
     pub fn check(&self) -> Result<()> {
         let zone_ok = |z: &Zone| [z.x, z.y, z.w, z.h].iter().all(|v| (0.0..=1.0).contains(v));
         if !(0.1..=0.95).contains(&self.threshold) { return Err("Threshold must be between 0.1 and 0.95".into()) }
+        if !(0.0..=0.8).contains(&self.min_size) { return Err("The smallest person can be at most 80% of the picture".into()) }
         self.schedule.check()?;
         if self.ignore.len() > Self::MAX_ZONES || !self.ignore.iter().all(zone_ok) { return Err("Bad ignore zone".into()) }
         if !(5..=3600).contains(&self.empty_after) { return Err("Visit end must be between 5 and 3600 seconds".into()) }
@@ -67,7 +70,12 @@ impl Settings {
         Ok(())
     }
 
+    pub fn too_small(&self, d: &Detection) -> bool {
+        d.bbox[2].min(1.0) - d.bbox[0].max(0.0) < self.min_size
+    }
+
     pub fn ignores(&self, d: &Detection) -> bool {
+        if self.too_small(d) { return true }
         let [y0, x0, y1, x1] = d.bbox;
         let (x, y) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         self.ignore.iter().any(|z| z.contains(x, y))
@@ -97,6 +105,14 @@ mod tests {
         let at = |bbox| Detection { class: 0, score: 0.9, bbox };
         assert!(s.ignores(&at([0.1, 0.1, 0.3, 0.3])));
         assert!(!s.ignores(&at([0.1, 0.4, 0.3, 0.9])));
+        s.min_size = 0.3;
+        s.check().unwrap();
+        assert!(s.ignores(&at([0.6, 0.6, 0.8, 0.9])) && !s.ignores(&at([0.6, 0.6, 0.95, 0.7])));
+        // only the part inside the picture counts
+        assert!(s.ignores(&at([0.8, 0.6, 1.2, 0.9])));
+        s.min_size = 0.9;
+        assert!(s.check().is_err());
+        s.min_size = 0.0;
         s.threshold = f32::NAN;
         assert!(s.check().is_err());
         assert!(serde_json::from_str::<Settings>(r#"{"armed":false}"#).is_ok_and(|s| !s.armed && s.empty_after == 30));

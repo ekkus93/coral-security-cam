@@ -9,11 +9,11 @@ export type Zone = { x: number; y: number; w: number; h: number }
 export type Hours = { on: boolean; from: number; to: number }
 export type Schedule = { enabled: boolean; days: Hours[]; timezone: string }
 export type Settings = {
-  armed: boolean; schedule: Schedule; threshold: number; ignore: Zone[]; empty_after: number; max_clip: number; daily_mb: number; storage_mb: number
+  armed: boolean; schedule: Schedule; threshold: number; ignore: Zone[]; min_size: number; empty_after: number; max_clip: number; daily_mb: number; storage_mb: number
 }
 
 export type EmailConfig = {
-  enabled: boolean; from: string; to: string[]; clip: boolean; gap: number; timezone: string; password?: string
+  enabled: boolean; from: string; to: string[]; clip: boolean; more: boolean; gap: number; timezone: string; password?: string
 }
 export type Email = {
   config: EmailConfig; has_password: boolean; waiting: number

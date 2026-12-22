@@ -11,16 +11,29 @@ export const Row = ({ label, help, children }: { label: string; help?: string; c
 export const Switch = ({ checked, change }: { checked: boolean; change: (on: boolean) => void }) =>
   <input type="checkbox" role="switch" className="switch" checked={checked} onChange={e => change(e.target.checked)} />
 
-export function Sureness({ value, change }: { value: number; change: (v: number) => void }) {
-  const [min, max] = [0.1, 0.95]
+function Slider({ label, help, shown, value, min, max, step, change }: {
+  label: string; help: string; shown: string; value: number; min: number; max: number; step: number; change: (v: number) => void
+}) {
   return (
     <label className="row tall">
       <span className="text">
-        <span className="split"><span>How sure to be that it's a person</span><output>{Math.round(value * 100)}%</output></span>
-        <small>Lower finds people further away. Higher gives fewer false alarms.</small>
+        <span className="split"><span>{label}</span><span className="shown">{shown}</span></span>
+        <small>{help}</small>
       </span>
-      <input type="range" min={min} max={max} step={0.05} value={value} onChange={e => change(e.target.valueAsNumber)}
+      <input type="range" min={min} max={max} step={step} value={value} onChange={e => change(e.target.valueAsNumber)}
         style={{ '--at': (value - min) / (max - min) } as CSSProperties} />
     </label>
   )
 }
+
+type Percent = { value: number; change: (v: number) => void }
+
+export const Sureness = ({ value, change }: Percent) => (
+  <Slider label="How sure to be that it's a person" help="Lower finds people further away. Higher gives fewer false alarms."
+    shown={`${Math.round(value * 100)}%`} value={value} min={0.1} max={0.95} step={0.05} change={change} />
+)
+
+export const SmallestPerson = ({ value, change }: Percent) => (
+  <Slider label="Smallest person" help="Ignores people who look less tall than this part of the picture because they are far away. The Watch page marks them as ignored."
+    shown={value ? `${Math.round(value * 100)}%` : 'Any size'} value={value} min={0} max={0.8} step={0.05} change={change} />
+)
