@@ -503,7 +503,7 @@ mod tests {
     /// The command line adds a user while the website is changing a password.
     #[tokio::test]
     async fn password_change_waits_for_other_writers() {
-        let app = server_app("web-test-7");
+        let app = server_app("web-test-10");
         let r = router(app.clone());
         let c = log_in(&r, "correct horse").await.unwrap();
         let (locked, ready) = std::sync::mpsc::channel();
