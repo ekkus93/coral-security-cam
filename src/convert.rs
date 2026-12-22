@@ -122,6 +122,30 @@ pub fn yuyv_to_planar_420(src: &[u8], w: usize, h: usize, out: &mut [u8]) {
     }
 }
 
+/// Outlines boxes (top, left, bottom, right; 0 to 1) on a YUYV picture: teal
+/// with a dark edge, so that they show on any background.
+pub fn draw_boxes(yuyv: &mut [u8], width: usize, height: usize, boxes: &[[f32; 4]]) {
+    const DARK: [u8; 3] = [20, 128, 128];
+    const TEAL: [u8; 3] = [195, 143, 71];
+    // two pixels share their colour, so all sizes across are even
+    const EDGE: usize = 2;
+    const LINE: usize = 6;
+    for b in boxes {
+        let at = |v: f32, size: usize| (v.clamp(0.0, 1.0) * size as f32) as usize & !1;
+        let (top, left, bottom, right) = (at(b[0], height), at(b[1], width), at(b[2], height), at(b[3], width));
+        for y in top..bottom {
+            for x in (left..right).step_by(2) {
+                // distance to the nearest side
+                let d = (y - top).min(bottom - 1 - y).min(x - left).min(right - 2 - x);
+                if d >= LINE + EDGE { continue }
+                let [l, u, v] = if (EDGE..LINE).contains(&d) { TEAL } else { DARK };
+                let i = (y * width + x) * 2;
+                yuyv[i..i + 4].copy_from_slice(&[l, u, l, v]);
+            }
+        }
+    }
+}
+
 /// Colour detail kept in the JPEG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chroma {
@@ -245,6 +269,20 @@ mod tests {
                 assert!(a.abs_diff(b) <= 4, "{:?} vs {want:?}", &image.pixels[..3]);
             }
         }
+    }
+
+    #[test]
+    fn boxes_are_outlines() {
+        let (w, h) = (64, 48);
+        let mut p = [100, 128].repeat(w * h);
+        draw_boxes(&mut p, w, h, &[[0.25, 0.25, 0.75, 0.75]]);
+        let luma = |x: usize, y: usize| p[(y * w + x) * 2];
+        // dark, teal, dark, then the untouched inside
+        assert_eq!([15, 16, 18, 21, 22, 24].map(|x| luma(x, 24)), [100, 20, 195, 195, 20, 100]);
+        assert_eq!([11, 12, 14, 17, 18, 20].map(|y| luma(32, y)), [100, 20, 195, 195, 20, 100]);
+        assert_eq!((luma(47, 24), luma(48, 24), luma(32, 35), luma(32, 36)), (20, 100, 20, 100));
+        // empty, reversed and overhanging boxes are harmless
+        draw_boxes(&mut p, w, h, &[[0.5; 4], [0.9, 0.9, 0.1, 0.1], [-1.0, -1.0, 2.0, 2.0], [0.0, 0.0, 0.05, 0.05]]);
     }
 
     #[test]

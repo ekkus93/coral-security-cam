@@ -4,7 +4,7 @@
 use crate::{
     Result,
     camera::Camera,
-    convert::{Chroma, JpegEncoder, yuyv_to_planar_420, yuyv_to_rgb_average},
+    convert::{Chroma, JpegEncoder, draw_boxes, yuyv_to_planar_420, yuyv_to_rgb_average},
     detect::Detector,
     mail::{CLIP_SECONDS, Mail},
     mp4::{Mp4Writer, Sample, TIMESCALE, sample_from_annex_b},
@@ -170,6 +170,13 @@ fn live(app: &App, frames: &mpsc::Receiver<Arc<Frame>>) -> Result<()> {
     Ok(())
 }
 
+/// The picture for an email, with a box around everyone who counts.
+fn with_boxes(enc: &mut JpegEncoder, frame: &Frame, boxes: &[[f32; 4]]) -> Result<Vec<u8>> {
+    let mut picture = frame.data.clone();
+    draw_boxes(&mut picture, WIDTH, HEIGHT, boxes);
+    enc.encode(&picture, WIDTH, HEIGHT)
+}
+
 fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<Record>, last_seen: &AtomicI64, tflite: &str, model: &str) -> Result<()> {
     let mut det = Detector::new(tflite, model)?;
     let mut enc = JpegEncoder::new(85, Chroma::Half)?;
@@ -179,6 +186,10 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
     // the running visit and the best snapshot score so far
     let mut visit: Option<(Visit, f32)> = None;
     let mut crowd = Crowd::new(0, 0);
+    // whether the running visit is reported by email
+    let mut reported = false;
+    // the last picture that shows everyone, as single checks can miss someone
+    let mut complete: Option<(Arc<Frame>, Vec<[f32; 4]>)> = None;
     let mut slow_values = (Instant::now() - Duration::from_secs(60), 0.0, 0);
     let mut last_save = Instant::now();
     for f in frames {
@@ -187,9 +198,11 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
         let settings = app.settings.read().unwrap().clone();
         let people: Vec<Person> = found.iter().filter(|d| d.class == 0 && d.score >= settings.threshold)
             .map(|d| Person { score: d.score, bbox: d.bbox.map(|v| v.clamp(0.0, 1.0)), ignored: settings.ignores(d) }).collect();
-        let count = people.iter().filter(|p| !p.ignored).count();
+        let boxes: Vec<[f32; 4]> = people.iter().filter(|p| !p.ignored).map(|p| p.bbox).collect();
+        let count = boxes.len();
         let best = people.iter().filter(|p| !p.ignored).map(|p| p.score).fold(0.0, f32::max);
         let steady_count = steady.update(count);
+        if count >= steady_count { complete = Some((f.clone(), boxes.clone())) }
         let now = now_ms();
         if count > 0 { last_seen.store(now, Relaxed) }
 
@@ -210,7 +223,7 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
             let v = Visit { id: now, end: None, people: steady_count.max(1), clip_seconds: None };
             app.store.cleanup(settings.storage_mb, KEEP_FREE_MB)?;
             app.store.add(v.clone())?;
-            app.mail.arrived(v.id)?;
+            reported = app.mail.arrived(v.id)?;
             record.send(Record::Start(v.id))?;
             crowd = Crowd::new(now, v.people);
             visit = Some((v, 0.0));
@@ -220,9 +233,11 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
             if best > *best_so_far && now - v.id < 10_000 {
                 *best_so_far = best;
                 std::fs::write(app.store.path(v.id).join("snapshot.jpg"), enc.encode(&f.data, WIDTH, HEIGHT)?)?;
+                if reported { std::fs::write(app.store.path(v.id).join("alert.jpg"), with_boxes(&mut enc, &f, &boxes)?)? }
             }
             if let Some(people) = crowd.update(now, steady_count) && app.mail.wants_more() {
-                app.mail.more(now, people, &enc.encode(&f.data, WIDTH, HEIGHT)?)?;
+                let (frame, boxes) = complete.as_ref().map_or((&f, &boxes), |(f, b)| (f, b));
+                app.mail.more(now, people, &with_boxes(&mut enc, frame, boxes)?)?;
             }
             let more = steady_count > v.people;
             v.people = v.people.max(steady_count);

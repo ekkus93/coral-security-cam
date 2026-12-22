@@ -138,16 +138,18 @@ impl Mail {
         (self.send)(&config, &message).map_err(|f| match f { Failure::Later(e) | Failure::Refused(e) => e.into() })
     }
 
-    /// Someone came in. Queues the alert unless the last one was too recent.
-    pub fn arrived(&self, visit: i64) -> Result<()> {
+    /// Someone came in. Queues the alert unless the last one was too recent;
+    /// returns whether it did.
+    pub fn arrived(&self, visit: i64) -> Result<bool> {
         let s = self.state.lock().unwrap();
-        if !s.config.enabled { return Ok(()) }
+        if !s.config.enabled { return Ok(false) }
         let last_file = self.data.join("last-alert");
         let last: i64 = fs::read_to_string(&last_file).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
         // a last alert in the future means that the clock was wrong
-        if (0..i64::from(s.config.gap) * 60_000).contains(&(visit - last)) { return Ok(()) }
+        if (0..i64::from(s.config.gap) * 60_000).contains(&(visit - last)) { return Ok(false) }
         write_atomic(&last_file, visit.to_string().as_bytes())?;
-        self.queue(visit, Kind::Arrival, b"")
+        self.queue(visit, Kind::Arrival, b"")?;
+        Ok(true)
     }
 
     /// The first seconds of a visit's clip are on disk.
@@ -262,7 +264,8 @@ fn alert(config: &Config, visit: i64, kind: Kind, dir: &Path, queued: &Path) -> 
             (&*format!("Another person came in, {people} people now"), format!("Your room camera saw {people} people on {day}."), Attachment::new(format!("{file}.jpg")).body(jpeg, ContentType::parse("image/jpeg")?))
         }
         Kind::Arrival => {
-            let Ok(jpeg) = fs::read(dir.join("snapshot.jpg")) else { return Ok(None) };
+            // the copy with boxes, if there is one
+            let Ok(jpeg) = fs::read(dir.join("alert.jpg")).or_else(|_| fs::read(dir.join("snapshot.jpg"))) else { return Ok(None) };
             ("Someone is in the room", format!("Your room camera saw someone on {day}."), Attachment::new(format!("{file}.jpg")).body(jpeg, ContentType::parse("image/jpeg")?))
         }
         Kind::Clip => {
