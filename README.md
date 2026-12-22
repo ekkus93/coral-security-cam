@@ -23,6 +23,7 @@ from https://github.com/google-coral/test_data.
 The camera then starts at boot, as its own user, and is reachable over USB and
 Wi-Fi on port 8443. On the board:
 
+    # you can also change your own password on the website, under Settings
     sudo coral-cam-user NAME                   # add a login or change its password
     sudo coral-cam-user --remove NAME
     journalctl -u coral-security-cam           # messages (sudo not needed for mendel)

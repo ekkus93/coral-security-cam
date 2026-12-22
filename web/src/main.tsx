@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { ApiError, api, message, onLoggedOut, type Status } from './api'
 import { Live } from './Live'
 import { EmailSettings } from './EmailSettings'
+import { PasswordSettings } from './Password'
 import { SetupPage } from './Setup'
 import { SettingsPage } from './Settings'
 import { Icon, Mark, type IconName } from './Icon'
@@ -37,7 +38,6 @@ function Login({ done }: { done: () => void }) {
         <p role="alert" className="error">{error}</p>
         <button className="primary" disabled={busy}>{busy ? 'Checking…' : 'Log in'}</button>
       </form>
-      <div className="panes" aria-hidden="true"><i /><i /><i /><i /></div>
       <ThemeButton />
     </div>
   )
@@ -81,7 +81,7 @@ function Camera() {
         {!connected && <p role="alert" className="notice"><Icon name="offline" />Connection to the camera lost. Trying again…</p>}
         {page === 'watch' ? <div className="watch"><Live status={status} connected={connected} /><Visits refresh={`${status?.recording}`} /></div>
           : page === 'setup' ? <SetupPage status={status} finish={() => setPage('watch')} />
-          : <><h1>Settings</h1><SettingsPage /><EmailSettings /></>}
+          : <><h1>Settings</h1><SettingsPage /><EmailSettings /><PasswordSettings /></>}
       </main>
     </div>
   )

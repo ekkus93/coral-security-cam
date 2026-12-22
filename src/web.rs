@@ -3,13 +3,13 @@
 use crate::{Result, mail::Config, pipeline::{App, now_ms}, settings::{Settings, write_atomic}, setup::Setup};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, Bytes},
     extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::{Event, KeepAlive}},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use rust_embed::RustEmbed;
 use serde::Deserialize;
@@ -31,13 +31,42 @@ const COOKIE: &str = "coral_session";
 const SESSION: Duration = Duration::from_secs(14 * 24 * 3600);
 /// Wrong passwords allowed per address before it has to wait.
 const FREE_TRIES: u32 = 5;
+const MIN_PASSWORD: usize = 10;
 
 pub struct Web {
     app: Arc<App>,
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Mutex<HashMap<String, Session>>,
+    /// Held while the file with the accounts is changed.
+    accounts: Mutex<()>,
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 type Shared = State<Arc<Web>>;
+
+#[derive(Clone)]
+struct Session { user: String, end: Instant }
+
+/// The login a request came with.
+#[derive(Clone)]
+struct Current { token: String, user: String }
+
+impl Web {
+    fn session(&self, token: &str) -> Option<Session> {
+        self.sessions.lock().unwrap().get(token).filter(|s| s.end > Instant::now()).cloned()
+    }
+
+    /// Counts a password try before it is checked, so parallel requests can't get around the limit.
+    fn count_try(&self, ip: IpAddr) -> Api<()> {
+        let mut failures = self.failures.lock().unwrap();
+        failures.retain(|_, (_, last)| last.elapsed() < Duration::from_secs(3600));
+        let (count, last) = failures.entry(ip).or_insert((0, Instant::now()));
+        let wait = wait_after(*count).saturating_sub(last.elapsed());
+        if !wait.is_zero() {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, format!("Too many tries. Wait {} seconds.", wait.as_secs() + 1)));
+        }
+        (*count, *last) = (*count + 1, Instant::now());
+        Ok(())
+    }
+}
 
 struct ApiError(StatusCode, String);
 impl IntoResponse for ApiError {
@@ -50,7 +79,7 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 type Api<T> = std::result::Result<T, ApiError>;
 
 pub fn hash_password(password: &str) -> Result<String> {
-    if password.chars().count() < 10 { return Err("the password needs at least 10 characters".into()) }
+    if password.chars().count() < MIN_PASSWORD { return Err(format!("the password needs at least {MIN_PASSWORD} characters").into()) }
     let mut salt = [0; 16];
     getrandom::fill(&mut salt)?;
     let salt = SaltString::encode_b64(&salt).map_err(|e| e.to_string())?;
@@ -96,9 +125,10 @@ fn wait_after(failures: u32) -> Duration {
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    let web = Arc::new(Web { app, sessions: Mutex::default(), failures: Mutex::default() });
+    let web = Arc::new(Web { app, sessions: Mutex::default(), accounts: Mutex::default(), failures: Mutex::default() });
     let private = Router::new()
-        .route("/api/session", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/api/session", get(|Extension(c): Extension<Current>| async move { Json(json!({ "user": c.user })) }))
+        .route("/api/password", put(change_password))
         .route("/api/logout", post(logout))
         .route("/api/events", get(events))
         .route("/api/live.mjpg", get(live))
@@ -149,9 +179,11 @@ fn session(h: &HeaderMap) -> Option<&str> {
         .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
 }
 
-async fn require_login(State(web): Shared, req: Request, next: Next) -> Response {
-    let ok = session(req.headers()).is_some_and(|s| web.sessions.lock().unwrap().get(s).is_some_and(|end| *end > Instant::now()));
-    if ok { next.run(req).await } else { ApiError(StatusCode::UNAUTHORIZED, "Please log in".into()).into_response() }
+async fn require_login(State(web): Shared, mut req: Request, next: Next) -> Response {
+    let current = session(req.headers()).and_then(|t| Some(Current { token: t.into(), user: web.session(t)?.user }));
+    let Some(current) = current else { return ApiError(StatusCode::UNAUTHORIZED, "Please log in".into()).into_response() };
+    req.extensions_mut().insert(current);
+    next.run(req).await
 }
 
 #[derive(Deserialize)]
@@ -159,19 +191,11 @@ struct Login { user: String, password: String }
 
 async fn login(State(web): Shared, ConnectInfo(from): ConnectInfo<SocketAddr>, Json(body): Json<Login>) -> Api<Response> {
     let ip = from.ip();
-    {
-        // count the try before checking it, so parallel requests can't get around the limit
-        let mut failures = web.failures.lock().unwrap();
-        failures.retain(|_, (_, last)| last.elapsed() < Duration::from_secs(3600));
-        let (count, last) = failures.entry(ip).or_insert((0, Instant::now()));
-        let wait = wait_after(*count).saturating_sub(last.elapsed());
-        if !wait.is_zero() {
-            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, format!("Too many tries. Wait {} seconds.", wait.as_secs() + 1)));
-        }
-        (*count, *last) = (*count + 1, Instant::now());
-    }
+    web.count_try(ip)?;
     let w = web.clone();
-    if !tokio::task::spawn_blocking(move || load_users(&w.app.data).map(|u| login_ok(&u, body.user.trim(), &body.password)).map_err(|e| e.to_string())).await.map_err(internal)?.map_err(internal)? {
+    let user = body.user.trim().to_string();
+    let name = user.clone();
+    if !tokio::task::spawn_blocking(move || load_users(&w.app.data).map(|u| login_ok(&u, &name, &body.password)).map_err(|e| e.to_string())).await.map_err(internal)?.map_err(internal)? {
         return Err(ApiError(StatusCode::UNAUTHORIZED, "Wrong user name or password".into()));
     }
     web.failures.lock().unwrap().remove(&ip);
@@ -180,8 +204,8 @@ async fn login(State(web): Shared, ConnectInfo(from): ConnectInfo<SocketAddr>, J
     let token: String = token.iter().map(|b| format!("{b:02x}")).collect();
     let cookie = format!("{COOKIE}={token}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Strict", SESSION.as_secs());
     let mut sessions = web.sessions.lock().unwrap();
-    sessions.retain(|_, end| *end > Instant::now());
-    sessions.insert(token, Instant::now() + SESSION);
+    sessions.retain(|_, s| s.end > Instant::now());
+    sessions.insert(token, Session { user, end: Instant::now() + SESSION });
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
 
@@ -190,15 +214,44 @@ async fn logout(State(web): Shared, headers: HeaderMap) -> Response {
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, format!("{COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict"))]).into_response()
 }
 
-async fn events(State(web): Shared) -> impl IntoResponse {
+#[derive(Deserialize)]
+struct NewPassword { current: String, new: String }
+
+/// Changes the password of whoever is logged in, and ends that user's other logins.
+async fn change_password(State(web): Shared, ConnectInfo(from): ConnectInfo<SocketAddr>, Extension(me): Extension<Current>, Json(body): Json<NewPassword>) -> Api<StatusCode> {
+    if body.new.chars().count() < MIN_PASSWORD {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("The new password needs at least {MIN_PASSWORD} characters")));
+    }
+    web.count_try(from.ip())?;
+    let (w, user) = (web.clone(), me.user.clone());
+    let changed = tokio::task::spawn_blocking(move || {
+        let _accounts = w.accounts.lock().unwrap();
+        let change = || -> Result<bool> {
+            let mut users = load_users(&w.app.data)?;
+            if !login_ok(&users, &user, &body.current) { return Ok(false) }
+            users.insert(user, hash_password(&body.new)?);
+            save_users(&w.app.data, &users)?;
+            Ok(true)
+        };
+        change().map_err(|e| e.to_string())
+    }).await.map_err(internal)?.map_err(internal)?;
+    // not 401, which would mean that the login has ended
+    if !changed { return Err(ApiError(StatusCode::FORBIDDEN, "The current password is wrong".into())) }
+    web.failures.lock().unwrap().remove(&from.ip());
+    web.sessions.lock().unwrap().retain(|token, s| s.user != me.user || *token == me.token);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn events(State(web): Shared, Extension(me): Extension<Current>) -> impl IntoResponse {
     let stream = WatchStream::new(web.app.status.subscribe())
+        .take_while(move |_| web.session(&me.token).is_some())
         .map(|s| Ok::<_, Infallible>(Event::default().json_data(s).unwrap_or_default()));
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-async fn live(State(web): Shared) -> impl IntoResponse {
+async fn live(State(web): Shared, Extension(me): Extension<Current>) -> impl IntoResponse {
     // a slow viewer skips pictures instead of falling behind
-    let stream = WatchStream::from_changes(web.app.live.subscribe()).map(|jpeg| {
+    let stream = WatchStream::from_changes(web.app.live.subscribe()).take_while(move |_| web.session(&me.token).is_some()).map(|jpeg| {
         let mut part = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len()).into_bytes();
         part.extend(jpeg.iter());
         part.extend(b"\r\n");
@@ -305,7 +358,7 @@ mod tests {
     async fn everything_private_needs_a_login() {
         let r = server("web-test-1");
         for (m, p) in [("GET", "/api/session"), ("GET", "/api/events"), ("GET", "/api/live.mjpg"), ("GET", "/api/visits"), ("GET", "/api/visits/5/clip.mp4"),
-            ("DELETE", "/api/visits/5"), ("GET", "/api/settings"), ("PUT", "/api/settings"), ("GET", "/api/email"), ("PUT", "/api/email"), ("GET", "/api/setup"), ("POST", "/api/setup"), ("POST", "/api/email/test"), ("POST", "/api/logout")] {
+            ("DELETE", "/api/visits/5"), ("GET", "/api/settings"), ("PUT", "/api/settings"), ("GET", "/api/email"), ("PUT", "/api/email"), ("GET", "/api/setup"), ("POST", "/api/setup"), ("POST", "/api/email/test"), ("PUT", "/api/password"), ("POST", "/api/logout")] {
             assert_eq!(send(&r, m, p, "coral_session=00", HERE, "{}").await.status(), 401, "{m} {p}");
         }
     }
@@ -344,6 +397,41 @@ mod tests {
         assert_eq!(send(&r, "DELETE", "/api/visits/5", c, HERE, "").await.status(), 204);
         assert_eq!(send(&r, "POST", "/api/logout", c, HERE, "").await.status(), 204);
         assert_eq!(send(&r, "GET", "/api/visits", c, None, "").await.status(), 401);
+    }
+
+    async fn log_in(r: &Router, password: &str) -> Option<String> {
+        let res = send(r, "POST", "/api/login", "", HERE, &json!({ "user": "ann", "password": password }).to_string()).await;
+        Some(res.headers().get("set-cookie")?.to_str().unwrap().split(';').next()?.to_string())
+    }
+
+    #[tokio::test]
+    async fn changes_the_password() {
+        let r = server("web-test-4");
+        let (mine, other) = (log_in(&r, "correct horse").await.unwrap(), log_in(&r, "correct horse").await.unwrap());
+        let open = send(&r, "GET", "/api/events", &other, None, "").await;
+        let change = |current: &str, new: &str| json!({ "current": current, "new": new }).to_string();
+        assert_eq!(send(&r, "PUT", "/api/password", &mine, HERE, &change("wrong", "battery staple")).await.status(), 403);
+        assert_eq!(send(&r, "PUT", "/api/password", &mine, HERE, &change("correct horse", "short")).await.status(), 400);
+        assert_eq!(send(&r, "PUT", "/api/password", &mine, Some("https://evil"), &change("correct horse", "battery staple")).await.status(), 403);
+        assert_eq!(send(&r, "GET", "/api/session", &other, None, "").await.status(), 200);
+        assert_eq!(send(&r, "PUT", "/api/password", &mine, HERE, &change("correct horse", "battery staple")).await.status(), 204);
+        assert_eq!(send(&r, "GET", "/api/session", &mine, None, "").await.status(), 200);
+        assert_eq!(send(&r, "GET", "/api/session", &other, None, "").await.status(), 401);
+        // what the other device already had open ends too
+        let rest = tokio::time::timeout(Duration::from_secs(5), axum::body::to_bytes(open.into_body(), 10_000)).await;
+        assert!(rest.expect("the stream should end").unwrap().is_empty());
+        assert!(log_in(&r, "correct horse").await.is_none());
+        assert!(log_in(&r, "battery staple").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn slows_down_guessing_the_current_password() {
+        let r = server("web-test-5");
+        let c = log_in(&r, "correct horse").await.unwrap();
+        for _ in 0..FREE_TRIES {
+            assert_eq!(send(&r, "PUT", "/api/password", &c, HERE, r#"{"current":"wrong","new":"battery staple"}"#).await.status(), 403);
+        }
+        assert_eq!(send(&r, "PUT", "/api/password", &c, HERE, r#"{"current":"correct horse","new":"battery staple"}"#).await.status(), 429);
     }
 
     #[tokio::test]

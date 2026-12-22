@@ -1,19 +1,21 @@
-/* Material 3 roles. Tones come from Google's color library: dusk blue (hue
-   272) with amber (hue 72) as the tertiary color, for "someone is here". */
+/* Material 3 roles. Tones come from Google's color library: one teal family
+   (hue 190) on near-neutral greys. --here fills the frame when someone is in
+   the room; --lit marks people on the picture. */
 @font-face {
   font-family: 'Google Sans Flex'; font-weight: 1 1000; font-display: swap;
   src: url('@fontsource-variable/google-sans-flex/files/google-sans-flex-latin-rond-normal.woff2') format('woff2');
 }
 :root {
-  --primary: light-dark(#3859b1, #b4c5ff); --on-primary: light-dark(#fff, #002a77);
-  --secondary-container: light-dark(#dce1fd, #40465c); --on-secondary-container: light-dark(#141b2e, #dce1fd);
-  --lit: #ffb95a; --on-lit: #2a1800;
-  --error: light-dark(#ba1a1a, #ffb4ab); --on-error: light-dark(#fff, #690005);
+  --primary: light-dark(#006a64, #64d9cf); --on-primary: light-dark(#ffffff, #003734);
+  --secondary-container: light-dark(#cde8e4, #334b49); --on-secondary-container: light-dark(#061f1d, #cde8e4);
+  --here: light-dark(#006a64, #005d58); --on-here: light-dark(#ffffff, #b1fff7); --lit: #73e7dd; --on-lit: #00201e;
+  --mark: #00504b; --mark-pane: #00857e;
+  --error: light-dark(#ba1a1a, #ffb4ab); --on-error: light-dark(#ffffff, #690005);
   --error-container: light-dark(#ffdad6, #93000a); --on-error-container: light-dark(#410002, #ffdad6);
-  --surface: light-dark(#faf8ff, #121319); --surface-container: light-dark(#eeedf6, #1e1f26);
-  --surface-high: light-dark(#e8e7f0, #282a30); --surface-highest: light-dark(#e2e2ea, #33343b);
-  --on-surface: light-dark(#1a1b22, #e2e2ea); --on-surface-variant: light-dark(#434652, #c4c6d4);
-  --outline: light-dark(#747684, #8e909e); --outline-variant: light-dark(#c4c6d4, #434652);
+  --surface: light-dark(#f7faf8, #101414); --surface-container: light-dark(#eceeed, #1d2020);
+  --surface-high: light-dark(#e6e9e7, #272b2a); --surface-highest: light-dark(#e0e3e2, #323535);
+  --on-surface: light-dark(#191c1c, #e0e3e2); --on-surface-variant: light-dark(#3f4947, #bec9c7);
+  --outline: light-dark(#6f7977, #899391); --outline-variant: light-dark(#bec9c7, #3f4947);
   --ease: cubic-bezier(.2, 0, 0, 1);
   color-scheme: light dark;
   font: 400 1rem/1.5 'Google Sans Flex', system-ui, sans-serif;
@@ -103,13 +105,13 @@ main > h1 { max-width: 46rem; margin: .75rem auto 0; }
 /* the lit window: the one place where color shouts */
 .watch { display: grid; grid-template-columns: minmax(0, 1fr) 22rem; gap: 1.5rem; align-items: start; max-width: 100rem; margin: 0 auto; }
 .window { padding: .75rem; border-radius: 2rem; background: var(--surface-container); transition: background-color .6s var(--ease), color .6s var(--ease); }
-.window.occupied { background: var(--lit); color: var(--on-lit); }
+.window.occupied { background: var(--here); color: var(--on-here); }
 .state { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem 1.25rem; padding: .5rem .75rem 1rem; }
 .room { font-size: clamp(2.5rem, 5vw, 4rem); line-height: 1; font-weight: 600; letter-spacing: -.025em; font-variation-settings: 'ROND' 100; }
 .since { font-size: 1.0625rem; }
 .chip { display: inline-flex; align-items: center; gap: .5rem; margin-left: auto; min-height: 2.25rem; padding: 0 1rem 0 .75rem; border-radius: .75rem; font-size: .9375rem; font-weight: 500; background: color-mix(in srgb, currentColor 10%, transparent); }
 .chip .icon svg { width: 1.25rem; height: 1.25rem; }
-.recording { background: var(--on-lit); color: var(--lit); }
+.recording { background: var(--on-here); color: var(--here); }
 .recording::before { content: ''; width: .625rem; height: .625rem; border-radius: 50%; background: #ff5449; }
 .picture { position: relative; aspect-ratio: 16 / 9; background: #0c0e13; overflow: hidden; border-radius: 1.25rem; }
 .picture > img { display: block; width: 100%; height: 100%; }
@@ -165,11 +167,9 @@ progress::-webkit-progress-bar { background: var(--secondary-container); } progr
 .warning { padding: 1rem 1.25rem; border-radius: 1rem; background: var(--error-container); color: var(--on-error-container); }
 .dot { position: absolute; width: 14px; height: 14px; margin: -7px; border-radius: 50%; background: var(--lit); border: 2px solid var(--on-lit); pointer-events: none; }
 
-.welcome { display: grid; grid-template-columns: minmax(20rem, 1fr) minmax(0, 1.4fr); min-height: 100dvh; padding: 1.5rem; }
-.login { display: grid; gap: 1rem; align-content: center; width: min(22rem, 100%); margin: 0 auto; }
+.welcome { display: grid; place-items: center; min-height: 100dvh; padding: 1.5rem 1.5rem 5.5rem; }
+.login { display: grid; gap: 1rem; width: min(26rem, 100%); padding: 2.25rem; border-radius: 2rem; background: var(--surface-container); }
 .login .mark { width: 4rem; height: 4rem; } .login h1 { margin-top: .5rem; } .login .primary { min-height: 3.5rem; border-radius: 1.75rem; font-size: 1rem; margin-top: .5rem; }
-.panes { display: grid; grid-template: 1fr 1.3fr / 1.2fr 1fr; gap: 1rem; }
-.panes i { border-radius: 2rem; background: var(--secondary-container); } .panes i:nth-child(2) { background: var(--lit); } .panes i:nth-child(3) { background: var(--surface-container); } .panes i:nth-child(4) { background: var(--primary); }
 .welcome > .destination { position: fixed; left: 1.5rem; bottom: 1.25rem; }
 
 @media (max-width: 68rem) { .watch { grid-template-columns: minmax(0, 1fr); } }
@@ -186,6 +186,5 @@ progress::-webkit-progress-bar { background: var(--secondary-container); } progr
   .chip { min-height: 2rem; padding: 0 .75rem 0 .625rem; gap: .375rem; font-size: .875rem; }
   .row:has(.unit) { flex-wrap: wrap; }
   .hours div > label { width: 100%; } .hours div { padding-bottom: .4rem; }
-  .welcome { grid-template-columns: minmax(0, 1fr); } .panes { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { *, ::before { transition: none !important; animation: none !important; } }

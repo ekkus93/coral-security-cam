@@ -25,8 +25,8 @@ export const Icon = ({ name }: { name: IconName }) =>
 /** The app's mark: a window at night with one pane lit. */
 export const Mark = () => (
   <svg className="mark" viewBox="0 0 48 48" aria-hidden="true">
-    <rect width="48" height="48" rx="14" fill="var(--primary)" />
-    <g fill="var(--on-primary)" fillOpacity=".28"><rect x="11" y="11" width="12" height="12" rx="4" /><rect x="11" y="25" width="12" height="12" rx="4" /><rect x="25" y="25" width="12" height="12" rx="4" /></g>
+    <rect width="48" height="48" rx="14" fill="var(--mark)" />
+    <g fill="var(--mark-pane)"><rect x="11" y="11" width="12" height="12" rx="4" /><rect x="11" y="25" width="12" height="12" rx="4" /><rect x="25" y="25" width="12" height="12" rx="4" /></g>
     <rect x="25" y="11" width="12" height="12" rx="4" fill="var(--lit)" />
   </svg>
 )
