@@ -4,7 +4,7 @@
 //!   coral-security-cam check-gmail     (whether Gmail can be reached; sends nothing)
 //!   coral-security-cam run --data DIR --tflite LIB --model FILE [--listen 0.0.0.0:8443] [--camera /dev/video1]
 
-use coral_security_cam::{Result, mail::{self, Mail}, pipeline::{self, App, Status}, settings::Settings, visits::Store, web};
+use coral_security_cam::{Result, gate::Gate, mail::{self, Mail}, pipeline::{self, App, Status}, settings::Settings, visits::Store, web};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -72,8 +72,10 @@ fn start() -> Result<()> {
 fn run(data: PathBuf, tflite: String, model: String, listen: SocketAddr, camera: String) -> Result<()> {
     wait_for_clock();
     let tls = tls(&data)?;
+    let settings = Settings::load(&data.join("settings.json"))?;
     let app = Arc::new(App {
-        settings: Settings::load(&data.join("settings.json"))?.into(),
+        gate: Gate::new(&settings),
+        settings: settings.into(),
         store: Store::open(&data.join("visits"))?,
         mail: Mail::open(&data)?,
         setup: Default::default(),

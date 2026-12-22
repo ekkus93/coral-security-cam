@@ -1,6 +1,7 @@
 pub mod camera;
 pub mod convert;
 pub mod detect;
+pub mod gate;
 pub mod mail;
 pub mod mp4;
 pub mod pipeline;

@@ -280,6 +280,7 @@ async fn save_settings(State(web): Shared, Json(new): Json<Settings>) -> Api<Jso
     let data = serde_json::to_vec_pretty(&new).map_err(internal)?;
     write_atomic(&web.app.data.join("settings.json"), &data).map_err(internal)?;
     *current = new.clone();
+    web.app.gate.set_settings(&new, now_ms());
     Ok(Json(new))
 }
 
@@ -296,7 +297,9 @@ async fn change_setup(State(web): Shared, Json(action): Json<SetupAction>) -> Ap
         SetupAction::Walk => Setup::walk(now_ms()),
         SetupAction::Stop => Setup::Idle,
     };
-    *web.app.setup.lock().unwrap() = new.clone();
+    let mut setup = web.app.setup.lock().unwrap();
+    *setup = new.clone();
+    web.app.gate.set_setup(new.pausing(), now_ms());
     Ok(Json(new))
 }
 
@@ -333,15 +336,17 @@ mod tests {
     use crate::{mail::Mail, pipeline::Status, visits::{Store, Visit}};
     use tokio::sync::watch;
 
-    fn server(name: &str) -> Router {
+    fn server(name: &str) -> Router { router(server_app(name)) }
+
+    fn server_app(name: &str) -> Arc<App> {
         let data = crate::test_dir().join(name);
         let _ = std::fs::remove_dir_all(&data);
         let store = Store::open(&data.join("visits")).unwrap();
         store.add(Visit { id: 5, end: Some(9), people: 1, clip_seconds: Some(1.0) }).unwrap();
         std::fs::write(store.path(5).join("clip.mp4"), b"0123456789").unwrap();
         save_users(&data, &Users::from([("ann".into(), hash_password("correct horse").unwrap())])).unwrap();
-        let app = App { settings: Default::default(), store, mail: Mail::open(&data).unwrap(), setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, stop: Default::default() };
-        router(Arc::new(app))
+        let app = App { gate: crate::gate::Gate::new(&Settings::default()), settings: Default::default(), store, mail: Mail::open(&data).unwrap(), setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, stop: Default::default() };
+        Arc::new(app)
     }
 
     async fn send(r: &Router, method: &str, path: &str, cookie: &str, origin: Option<&str>, body: &str) -> Response {
@@ -402,6 +407,21 @@ mod tests {
     async fn log_in(r: &Router, password: &str) -> Option<String> {
         let res = send(r, "POST", "/api/login", "", HERE, &json!({ "user": "ann", "password": password }).to_string()).await;
         Some(res.headers().get("set-cookie")?.to_str().unwrap().split(';').next()?.to_string())
+    }
+
+    #[tokio::test]
+    async fn switches_interrupt_recording() {
+        let app = server_app("web-test-6");
+        let r = router(app.clone());
+        let c = log_in(&r, "correct horse").await.unwrap();
+        let mut period = app.gate.check(now_ms());
+        // each change counts, even if no picture is taken in between
+        for (method, path, off, on) in [("PUT", "/api/settings", r#"{"armed":false}"#, r#"{"armed":true}"#),
+            ("POST", "/api/setup", r#"{"action":"walk"}"#, r#"{"action":"stop"}"#), ("POST", "/api/setup", r#"{"action":"learn","minutes":5,"keep":true}"#, r#"{"action":"stop"}"#)] {
+            for body in [off, on] { assert_eq!(send(&r, method, path, &c, HERE, body).await.status(), 200) }
+            assert_eq!(app.gate.check(now_ms()), period + 2, "{off}");
+            period += 2;
+        }
     }
 
     #[tokio::test]

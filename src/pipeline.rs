@@ -5,7 +5,8 @@ use crate::{
     Result,
     camera::Camera,
     convert::{Chroma, JpegEncoder, draw_boxes, yuyv_to_planar_420, yuyv_to_rgb_average},
-    detect::Detector,
+    detect::{Detection, Detector},
+    gate::{Gate, Period, Stamp, allowed},
     mail::{CLIP_SECONDS, Mail},
     mp4::{Mp4Writer, Sample, TIMESCALE, sample_from_annex_b},
     settings::Settings,
@@ -67,6 +68,7 @@ pub struct Status {
 /// Shared by the pipeline and the web server.
 pub struct App {
     pub settings: RwLock<Settings>,
+    pub gate: Gate,
     pub store: Store,
     pub mail: Mail,
     pub setup: Mutex<Setup>,
@@ -82,9 +84,9 @@ pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-struct Frame { data: Vec<u8>, at: Instant }
+struct Frame { data: Vec<u8>, at: Instant, period: Period }
 
-enum Record { Frame(Arc<Frame>), Start(i64), Stop }
+enum Record { Frame(Arc<Frame>), Start(i64, Period), Stop }
 
 /// Encoded chunk, or an error.
 type Encoded = Result<(Vec<Sample>, (Vec<u8>, Vec<u8>))>;
@@ -134,14 +136,18 @@ pub fn run(app: Arc<App>, tflite: String, model: String, device: String) -> Resu
       start("detection", Box::new(move || detect(&app, &detect_rx, &tx, &last_seen, &tflite, &model)))?; }
     start("camera", Box::new(move || {
         let mut cam = Camera::open(&device, WIDTH as u32, HEIGHT as u32, 30)?;
+        let mut stamp = Stamp::new(cam.buffers());
         for n in 0u64.. {
             if app.stop.load(Relaxed) { break }
             let to_record = n % RECORD_EVERY == 0;
             let to_live = n % LIVE_EVERY == 0 && app.live.receiver_count() > 0;
             let to_detect = n % DETECT_EVERY == 0;
             let mut frame = None;
-            let damaged = cam.next(|f| if to_record || to_live || to_detect {
-                frame = Some(Arc::new(Frame { data: f.to_vec(), at: Instant::now() }));
+            let damaged = cam.next(|f| {
+                let period = stamp.next(app.gate.check(now_ms()));
+                if to_record || to_live || to_detect {
+                    frame = Some(Arc::new(Frame { data: f.to_vec(), at: Instant::now(), period }));
+                }
             })?;
             let Some(frame) = frame.filter(|_| !damaged) else { continue };
             // a busy detector or live encoder just misses a frame
@@ -179,96 +185,165 @@ fn with_boxes(enc: &mut JpegEncoder, frame: &Frame, boxes: &[[f32; 4]]) -> Resul
 
 fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<Record>, last_seen: &AtomicI64, tflite: &str, model: &str) -> Result<()> {
     let mut det = Detector::new(tflite, model)?;
-    let mut enc = JpegEncoder::new(85, Chroma::Half)?;
     let (w, h) = (det.width, det.height);
-    let mut presence = Presence::default();
-    let mut steady = Count::default();
-    // the running visit and the best snapshot score so far
-    let mut visit: Option<(Visit, f32)> = None;
-    let mut crowd = Crowd::new(0, 0);
-    // whether the running visit is reported by email
-    let mut reported = false;
-    // the last picture that shows everyone, as single checks can miss someone
-    let mut complete: Option<(Arc<Frame>, Vec<[f32; 4]>)> = None;
-    let mut slow_values = (Instant::now() - Duration::from_secs(60), 0.0, 0);
-    let mut last_save = Instant::now();
+    let mut watcher = Watcher::new(app, record, last_seen)?;
     for f in frames {
         yuyv_to_rgb_average(&f.data, WIDTH, HEIGHT, det.input(), w, h);
         let found = det.run(0.1)?;
+        watcher.see(&f, &found, now_ms())?;
+    }
+    // the camera has closed
+    watcher.finish()
+}
+
+struct Running {
+    visit: Visit,
+    /// Score of the best snapshot so far.
+    best: f32,
+    crowd: Crowd,
+    /// Whether it is reported by email.
+    reported: bool,
+}
+
+/// What was seen since recording was last allowed. Starts afresh after each
+/// pause, so that nothing from before or during a pause ends up in a visit.
+#[derive(Default)]
+struct Evidence {
+    period: Period,
+    presence: Presence,
+    steady: Count,
+    running: Option<Running>,
+    /// The last picture that shows everyone, as single checks can miss someone.
+    complete: Option<(Arc<Frame>, Vec<[f32; 4]>)>,
+}
+
+/// Turns detections into visits and the room's status.
+struct Watcher<'a> {
+    app: &'a App,
+    record: &'a mpsc::Sender<Record>,
+    last_seen: &'a AtomicI64,
+    enc: JpegEncoder,
+    /// For the live status, which goes on during pauses.
+    presence: Presence,
+    evidence: Evidence,
+    slow_values: (Instant, f64, u64),
+    last_save: Instant,
+}
+
+impl<'a> Watcher<'a> {
+    fn new(app: &'a App, record: &'a mpsc::Sender<Record>, last_seen: &'a AtomicI64) -> Result<Self> {
+        Ok(Self {
+            app, record, last_seen, enc: JpegEncoder::new(85, Chroma::Half)?,
+            presence: Presence::default(), evidence: Evidence::default(),
+            slow_values: (Instant::now() - Duration::from_secs(60), 0.0, 0), last_save: Instant::now(),
+        })
+    }
+
+    /// Takes the detections of one picture.
+    fn see(&mut self, f: &Arc<Frame>, found: &[Detection], now: i64) -> Result<()> {
+        let app = self.app;
         let settings = app.settings.read().unwrap().clone();
         let people: Vec<Person> = found.iter().filter(|d| d.class == 0 && d.score >= settings.threshold)
             .map(|d| Person { score: d.score, bbox: d.bbox.map(|v| v.clamp(0.0, 1.0)), ignored: settings.ignores(d) }).collect();
-        let boxes: Vec<[f32; 4]> = people.iter().filter(|p| !p.ignored).map(|p| p.bbox).collect();
-        let count = boxes.len();
-        let best = people.iter().filter(|p| !p.ignored).map(|p| p.score).fold(0.0, f32::max);
-        let steady_count = steady.update(count);
-        if count >= steady_count { complete = Some((f.clone(), boxes.clone())) }
-        let now = now_ms();
-        if count > 0 { last_seen.store(now, Relaxed) }
 
         // people who are too small anyway don't need an ignored area
         let large: Vec<_> = found.iter().filter(|d| !settings.too_small(d)).cloned().collect();
-        let paused = app.setup.lock().unwrap().observe(now, &large);
+        let paused = {
+            let mut setup = app.setup.lock().unwrap();
+            let paused = setup.observe(now, &large);
+            app.gate.set_setup(paused, now);
+            paused
+        };
         let planned = settings.armed && settings.schedule.active(now);
-        let armed = planned && !paused;
-        let change = presence.update(now, count > 0, settings.empty_after);
-        let finish = |v: &Visit| app.store.update(v.id, |s| { s.end = Some(presence.last_seen); s.people = v.people });
-        if let Some((v, _)) = &visit && (change == Some(Change::Left) || !armed) {
-            record.send(Record::Stop)?;
-            finish(v)?;
-            visit = None;
-            app.store.cleanup(settings.storage_mb, KEEP_FREE_MB)?;
-        } else if visit.is_none() && presence.occupied && armed {
-            // also when recording is switched on while someone is there
-            let v = Visit { id: now, end: None, people: steady_count.max(1), clip_seconds: None };
-            app.store.cleanup(settings.storage_mb, KEEP_FREE_MB)?;
-            app.store.add(v.clone())?;
-            reported = app.mail.arrived(v.id)?;
-            record.send(Record::Start(v.id))?;
-            crowd = Crowd::new(now, v.people);
-            visit = Some((v, 0.0));
-        }
-        if let Some((v, best_so_far)) = &mut visit {
-            // keep the clearest picture of the first ten seconds
-            if best > *best_so_far && now - v.id < 10_000 {
-                *best_so_far = best;
-                std::fs::write(app.store.path(v.id).join("snapshot.jpg"), enc.encode(&f.data, WIDTH, HEIGHT)?)?;
-                if reported { std::fs::write(app.store.path(v.id).join("alert.jpg"), with_boxes(&mut enc, &f, &boxes)?)? }
-            }
-            if let Some(people) = crowd.update(now, steady_count) && app.mail.wants_more() {
-                let (frame, boxes) = complete.as_ref().map_or((&f, &boxes), |(f, b)| (f, b));
-                app.mail.more(now, people, &with_boxes(&mut enc, frame, boxes)?)?;
-            }
-            let more = steady_count > v.people;
-            v.people = v.people.max(steady_count);
-            // spare the flash storage
-            if more || last_save.elapsed() > Duration::from_secs(600) {
-                last_save = Instant::now();
-                app.store.update(v.id, |s| s.people = v.people)?;
-                app.store.cleanup(settings.storage_mb, KEEP_FREE_MB)?;
-            }
-        }
+        self.presence.update(now, people.iter().any(|p| !p.ignored), settings.empty_after);
 
-        if slow_values.0.elapsed() > Duration::from_secs(5) {
-            slow_values = (Instant::now(), temperature(), free_mb(&app.data));
+        // a picture that arrives late, after a change, doesn't count
+        let current = app.gate.check(now);
+        let period = if allowed(f.period) && f.period == current { current } else { 0 };
+        if period != self.evidence.period {
+            self.finish()?;
+            self.evidence = Evidence { period, ..Evidence::default() };
+        }
+        if allowed(period) { self.record_visit(f, &people, &settings, now)? }
+
+        if self.slow_values.0.elapsed() > Duration::from_secs(5) {
+            self.slow_values = (Instant::now(), temperature(), free_mb(&app.data));
         }
         app.status.send_modify(|s| {
-            if s.occupied != presence.occupied || s.since == 0 { s.since = now }
-            s.occupied = presence.occupied;
+            if s.occupied != self.presence.occupied || s.since == 0 { s.since = now }
+            s.occupied = self.presence.occupied;
             s.people = people;
-            s.recording = visit.is_some();
-            s.armed = armed;
+            s.recording = self.evidence.running.is_some();
+            s.armed = planned && !paused;
             s.paused = paused;
             s.starts = if settings.armed && !planned { settings.schedule.next_start(now) } else { None };
-            (s.temperature, s.free_mb) = (slow_values.1, slow_values.2);
+            (s.temperature, s.free_mb) = (self.slow_values.1, self.slow_values.2);
         });
+        Ok(())
     }
-    // the camera has closed: finish the running visit
-    if let Some((v, _)) = visit {
-        record.send(Record::Stop)?;
-        app.store.update(v.id, |s| { s.end = Some(presence.last_seen); s.people = v.people })?;
+
+    /// Starts, continues or ends a visit. Only for pictures that may be stored.
+    fn record_visit(&mut self, f: &Arc<Frame>, people: &[Person], settings: &Settings, now: i64) -> Result<()> {
+        let app = self.app;
+        let boxes: Vec<[f32; 4]> = people.iter().filter(|p| !p.ignored).map(|p| p.bbox).collect();
+        let best = people.iter().filter(|p| !p.ignored).map(|p| p.score).fold(0.0, f32::max);
+        let count = boxes.len();
+        if count > 0 { self.last_seen.store(now, Relaxed) }
+        let e = &mut self.evidence;
+        let steady_count = e.steady.update(count);
+        if count >= steady_count { e.complete = Some((f.clone(), boxes.clone())) }
+
+        match e.presence.update(now, count > 0, settings.empty_after) {
+            Some(Change::Left) => return self.finish(),
+            Some(Change::Arrived) => {
+                let visit = Visit { id: now, end: None, people: steady_count.max(1), clip_seconds: None };
+                app.store.cleanup(settings.storage_mb, KEEP_FREE_MB)?;
+                app.store.add(visit.clone())?;
+                let reported = app.mail.arrived(now)?;
+                self.record.send(Record::Start(now, f.period))?;
+                e.running = Some(Running { crowd: Crowd::new(now, visit.people), visit, best: 0.0, reported });
+            }
+            None => {}
+        }
+        let Some(r) = &mut e.running else { return Ok(()) };
+        let id = r.visit.id;
+        // keep the clearest picture of the first ten seconds
+        if best > r.best && now - id < 10_000 {
+            r.best = best;
+            std::fs::write(app.store.path(id).join("snapshot.jpg"), self.enc.encode(&f.data, WIDTH, HEIGHT)?)?;
+            if r.reported { std::fs::write(app.store.path(id).join("alert.jpg"), with_boxes(&mut self.enc, f, &boxes)?)? }
+        }
+        if let Some(people) = r.crowd.update(now, steady_count) && app.mail.wants_more() {
+            let (frame, boxes) = e.complete.as_ref().map_or((f, &boxes), |(f, b)| (f, b));
+            app.mail.more(now, people, &with_boxes(&mut self.enc, frame, boxes)?)?;
+        }
+        let more = steady_count > r.visit.people;
+        r.visit.people = r.visit.people.max(steady_count);
+        // spare the flash storage
+        if more || self.last_save.elapsed() > Duration::from_secs(600) {
+            self.last_save = Instant::now();
+            app.store.update(id, |s| s.people = r.visit.people)?;
+            app.store.cleanup(settings.storage_mb, KEEP_FREE_MB)?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// Ends the running visit, if there is one.
+    fn finish(&mut self) -> Result<()> {
+        let Some(r) = self.evidence.running.take() else { return Ok(()) };
+        self.record.send(Record::Stop)?;
+        // the clock may have been set back meanwhile
+        let end = self.evidence.presence.last_seen.max(r.visit.id);
+        self.app.store.update(r.visit.id, |s| { s.end = Some(end); s.people = r.visit.people })?;
+        let limit = self.app.settings.read().unwrap().storage_mb;
+        self.app.store.cleanup(limit, KEEP_FREE_MB)
+    }
+}
+
+/// Sends what has been collected, although nothing follows directly.
+fn end_chunk(chunk: &mut Vec<Arc<Frame>>, send: &mut impl FnMut(Vec<Arc<Frame>>, Instant) -> Result<()>) -> Result<()> {
+    let Some(last) = chunk.last().map(|f| f.at) else { return Ok(()) };
+    send(std::mem::take(chunk), last + Duration::from_millis(67))
 }
 
 /// Keeps the last seconds in memory and turns visits into chunks.
@@ -276,6 +351,7 @@ fn record(app: &App, rx: &mpsc::Receiver<Record>, chunks: &mpsc::Sender<ChunkJob
     let mut before: VecDeque<Arc<Frame>> = VecDeque::new();
     let mut chunk: Vec<Arc<Frame>> = vec![];
     let mut recording = false;
+    let mut period = 0;
     let mut frames_left = 0usize;
     let mut dropped = 0;
     let mut send = |frames: Vec<Arc<Frame>>, end: Instant| -> Result<()> {
@@ -294,6 +370,14 @@ fn record(app: &App, rx: &mpsc::Receiver<Record>, chunks: &mpsc::Sender<ChunkJob
     for msg in rx {
         match msg {
             Record::Frame(f) => {
+                if f.period != period {
+                    // what is in the chunk was still allowed; the seconds before weren't used
+                    end_chunk(&mut chunk, &mut send)?;
+                    before.clear();
+                    recording = false;
+                    period = f.period;
+                }
+                if !allowed(period) { continue }
                 let active = recording && frames_left > 0 && now_ms() - last_seen.load(Relaxed) < PAUSE_AFTER_MS;
                 if active {
                     // after a pause this first adds the seconds before the person came back
@@ -311,15 +395,16 @@ fn record(app: &App, rx: &mpsc::Receiver<Record>, chunks: &mpsc::Sender<ChunkJob
                     if before.len() > BEFORE { before.pop_front(); }
                 }
             }
-            Record::Start(id) => {
+            Record::Start(id, from) => {
                 write.send(Write::Open(id)).map_err(|_| "clip writer is gone")?;
-                recording = true;
+                // recording may have paused since this visit started
+                recording = from == period;
                 let (max_clip, daily_mb) = { let s = app.settings.read().unwrap(); (s.max_clip, s.daily_mb) };
                 frames_left = frames_allowed(max_clip, daily_mb, app.store.clip_bytes(id - 24 * 3600 * 1000));
                 if frames_left == 0 { eprintln!("visit {id}: no clip, the daily limit is reached") }
             }
             Record::Stop => {
-                if let Some(last) = chunk.last().map(|f| f.at) { send(std::mem::take(&mut chunk), last + Duration::from_millis(67))? }
+                end_chunk(&mut chunk, &mut send)?;
                 write.send(Write::Close).map_err(|_| "clip writer is gone")?;
                 recording = false;
             }
@@ -423,6 +508,7 @@ mod tests {
         let frame = |n: usize| Arc::new(Frame {
             data: (0..HEIGHT).flat_map(|y| (0..WIDTH / 2).flat_map(move |x| [((x + n * 4) / 4 + y / 8) as u8, 110, (x / 4) as u8, 140])).collect(),
             at: start + Duration::from_millis(n as u64 * 67),
+            period: 1,
         });
         let mut encs = [encoder().unwrap(), encoder().unwrap()];
         let mut planar = vec![0; WIDTH * HEIGHT * 3 / 2];
@@ -436,6 +522,132 @@ mod tests {
         }
         assert!((w.finish().unwrap() - 90.0 * 0.067).abs() < 0.01);
         std::fs::write(crate::test_dir().join("clip-test-short.mp4"), crate::mp4::first_seconds(&path, 3.0).unwrap().unwrap()).unwrap();
+    }
+
+    fn app(name: &str) -> App {
+        let data = crate::test_dir().join(name);
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let settings = Settings::default();
+        App {
+            gate: Gate::new(&settings), settings: settings.into(), store: Store::open(&data.join("visits")).unwrap(), mail: Mail::open(&data).unwrap(),
+            setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, stop: Default::default(),
+        }
+    }
+    fn small(mark: u8, period: Period) -> Record { Record::Frame(Arc::new(Frame { data: vec![mark], at: Instant::now(), period })) }
+    /// The marks of all frames that would be saved, per chunk, and the number of clips.
+    fn saved(app: &App, messages: Vec<Record>) -> (Vec<Vec<u8>>, usize) {
+        let (tx, rx) = mpsc::channel();
+        let (chunk_tx, chunks) = mpsc::channel();
+        let (write_tx, writes) = mpsc::channel();
+        for m in messages { tx.send(m).unwrap() }
+        drop(tx);
+        record(app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(now_ms()), &AtomicUsize::new(0)).unwrap();
+        drop((chunk_tx, write_tx));
+        (chunks.iter().map(|c| c.frames.iter().map(|f| f.data[0]).collect()).collect(), writes.iter().filter(|w| matches!(w, Write::Open(_))).count())
+    }
+
+    #[test]
+    fn paused_frames_are_never_saved() {
+        let app = app("pause-test-1");
+        const PAUSED: u8 = 99;
+        let run = |mark, period, n: usize| (0..n).map(move |_| small(mark, period));
+        // the usual three seconds from before the visit
+        let mut m: Vec<_> = run(0, 1, 10).chain(run(1, 1, 45)).collect();
+        m.push(Record::Start(now_ms(), 1));
+        m.extend(run(2, 1, 5));
+        m.push(Record::Stop);
+        assert_eq!(saved(&app, m).0.concat(), [vec![1; 45], vec![2; 5]].concat());
+
+        // paused while nobody was there: the seconds from before the pause go too
+        let mut m: Vec<_> = run(1, 1, 20).chain(run(PAUSED, 2, 20)).chain(run(3, 3, 5)).collect();
+        m.push(Record::Start(now_ms(), 3));
+        m.extend(run(4, 3, 2));
+        m.push(Record::Stop);
+        assert_eq!(saved(&app, m).0, [[3, 3, 3, 3, 3, 4, 4]]);
+
+        // paused during a visit; the detector's messages arrive late
+        let mut m: Vec<_> = run(1, 1, 5).collect();
+        m.push(Record::Start(now_ms(), 1));
+        m.extend(run(2, 1, 5).chain(run(PAUSED, 2, 60)).chain(run(3, 3, 5)));
+        m.push(Record::Stop);
+        m.extend(run(4, 3, 3));
+        m.push(Record::Start(now_ms(), 3));
+        m.extend(run(5, 3, 2));
+        m.push(Record::Stop);
+        assert_eq!(saved(&app, m), (vec![vec![1, 1, 1, 1, 1, 2, 2, 2, 2, 2], vec![3, 3, 3, 3, 3, 4, 4, 4, 5, 5]], 2));
+
+        // the pause began before the start of the visit got here
+        let mut m: Vec<_> = run(1, 1, 5).chain(run(PAUSED, 2, 1)).collect();
+        m.push(Record::Start(now_ms(), 1));
+        m.extend(run(PAUSED, 2, 40).chain(run(3, 3, 40)));
+        m.push(Record::Stop);
+        assert_eq!(saved(&app, m), (vec![], 1));
+    }
+
+    fn person() -> Vec<Detection> { vec![Detection { class: 0, score: 0.9, bbox: [0.2, 0.2, 0.8, 0.5] }] }
+
+    #[test]
+    fn a_pause_needs_fresh_evidence() {
+        let app = app("pause-test-2");
+        app.mail.save(crate::mail::Config { enabled: true, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), ..Default::default() }).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let seen = AtomicI64::new(0);
+        let mut w = Watcher::new(&app, &tx, &seen).unwrap();
+        let grey = |level: u8, period| Arc::new(Frame { data: [level, 128].repeat(WIDTH * HEIGHT), at: Instant::now(), period });
+        let set = |armed, now| {
+            let mut s = app.settings.write().unwrap();
+            s.armed = armed;
+            app.gate.set_settings(&s, now);
+        };
+        let t = 1_800_000_000_000;
+        let (day, night) = (grey(200, 1), grey(50, 2));
+
+        // paused while someone is there: live status only
+        set(false, t);
+        for i in 0..52 { w.see(&night, &person(), t + i * 200).unwrap() }
+        assert!(app.status.borrow().occupied && !app.status.borrow().recording);
+        for i in 52..150 { w.see(&night, &[], t + i * 200).unwrap() }
+        // switched on 20 s after they left: the room still counts as occupied
+        set(true, t + 30_000);
+        assert_eq!(app.gate.check(t + 30_000), 1);
+        for i in 150..200 {
+            // a picture from the pause that arrives late doesn't count either
+            if i < 160 { w.see(&night, &person(), t + i * 200).unwrap() }
+            w.see(&day, &[], t + i * 200).unwrap();
+        }
+        assert!(app.store.list().is_empty() && !app.data.join("last-alert").exists() && rx.try_recv().is_err());
+
+        // someone comes, and stays there during a pause
+        let t = t + 60_000;
+        for i in 0..5 { w.see(&day, &person(), t + i * 200).unwrap() }
+        assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 1)) if id == t + 400));
+        assert!(app.status.borrow().recording);
+        set(false, t + 1000);
+        // a late picture must not continue the visit
+        w.see(&day, &person(), t + 1000).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Record::Stop)) && !app.status.borrow().recording);
+        set(true, t + 2000);
+        let later = grey(120, 3);
+        w.see(&later, &person(), t + 2000).unwrap();
+        w.see(&later, &person(), t + 2200).unwrap();
+        assert!(rx.try_recv().is_err(), "one or two sightings aren't enough");
+        w.see(&later, &person(), t + 2400).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 3)) if id == t + 2400));
+        // the clock is set back, then the guided setup pauses
+        for i in 0..3 { w.see(&later, &person(), t - 5000 + i).unwrap() }
+        app.gate.set_setup(true, t);
+        *app.setup.lock().unwrap() = Setup::walk(t);
+        w.see(&later, &person(), t).unwrap();
+        assert!(app.status.borrow().paused && matches!(rx.try_recv(), Ok(Record::Stop)));
+
+        let visits = app.store.list();
+        assert_eq!(visits.len(), 2);
+        assert!(visits.iter().all(|v| v.end.is_some_and(|e| e >= v.id)), "{visits:?}");
+        for (v, level) in visits.iter().map(|v| (v.id, if v.id == t + 400 { 200u8 } else { 120 })) {
+            let picture = turbojpeg::decompress(&std::fs::read(app.store.path(v).join("snapshot.jpg")).unwrap(), turbojpeg::PixelFormat::GRAY).unwrap();
+            assert!(picture.pixels.iter().all(|p| p.abs_diff(level) < 4));
+        }
     }
 
     #[test]

@@ -49,6 +49,9 @@ impl Setup {
 
     pub fn walk(now: i64) -> Self { Self::Walk { end: now + WALK_MS } }
 
+    /// Whether recording has to pause.
+    pub fn pausing(&self) -> bool { matches!(self, Self::Learning { .. } | Self::Walk { .. }) }
+
     /// Takes the detections of one picture. True while recording has to pause.
     pub fn observe(&mut self, now: i64, found: &[Detection]) -> bool {
         match self {

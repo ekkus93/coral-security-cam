@@ -134,6 +134,9 @@ impl Camera {
         Ok(cam)
     }
 
+    /// How many frames the driver can hold until they are fetched.
+    pub fn buffers(&self) -> usize { self.buffers.len() }
+
     pub fn frame_len(&self) -> usize {
         self.width * self.height * 2
     }
