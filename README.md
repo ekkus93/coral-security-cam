@@ -28,6 +28,21 @@ Wi-Fi on port 8443. On the board:
     sudo coral-cam-user --remove NAME
     journalctl -u coral-security-cam           # messages (sudo not needed for mendel)
 
+### Opening it by name
+
+With Avahi on the board, the website is also at `https://NAME.local:8443`, where
+NAME is the board's host name (`sudo hostnamectl set-hostname NAME`, and change it
+in `/etc/hosts` too). The installer opens the firewall for name lookups on Wi-Fi,
+but doesn't change Avahi. If Avahi is limited to USB, set this in
+`/etc/avahi/avahi-daemon.conf` and restart `avahi-daemon`:
+
+    allow-interfaces=usb0,usb1,wlan0
+    publish-aaaa-on-ipv4=no        # the website only listens on IPv4
+
+The certificate contains the name the board had when it was made. After a rename,
+delete `tls-cert.pem` and `tls-key.pem` in `/var/lib/coral-security-cam` and restart
+`coral-security-cam` to get a new one.
+
 Settings and recordings are in `/var/lib/coral-security-cam`. Video is written
 only during visits, at most 500 MB in 24 hours unless changed in Settings.
 
