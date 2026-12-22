@@ -10,6 +10,8 @@ if [ "${1:-}" = --remove ]; then
   "${app[@]}" remove-user --data "$data" --user "${2:?name missing}"
 else
   name="${1:?usage: coral-cam-user [--remove] NAME}"
+  # fails on a damaged accounts file, which no password would get past
+  "${app[@]}" count-users --data "$data" >/dev/null
   while :; do
     read -rsp "Password for $name on the camera's website (10+ characters): " one; echo
     read -rsp "Again: " two; echo

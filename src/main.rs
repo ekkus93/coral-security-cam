@@ -1,6 +1,7 @@
 //! Room camera for the Coral Dev Board Mini.
 //!   coral-security-cam set-password --data DIR --user NAME   (adds a user or changes a password, read from stdin)
-//!   coral-security-cam remove-user --data DIR --user NAME
+//!   coral-security-cam remove-user --data DIR --user NAME   (never the last one)
+//!   coral-security-cam count-users --data DIR   (for the installer; fails if the accounts file is damaged)
 //!   coral-security-cam check-gmail     (whether Gmail can be reached; sends nothing)
 //!   coral-security-cam run --data DIR --tflite LIB --model FILE [--listen 0.0.0.0:8443] [--camera /dev/video1]
 
@@ -23,7 +24,7 @@ fn main() {
 
 fn start() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
-    let (command, options) = args.split_first().ok_or("usage: coral-security-cam run|set-password|remove-user --data DIR ...")?;
+    let (command, options) = args.split_first().ok_or("usage: coral-security-cam run|set-password|remove-user|count-users --data DIR ...")?;
     if options.len() % 2 != 0 { return Err("every option needs a value".into()) }
     let options: HashMap<&str, &str> = options.chunks(2).map(|c| (c[0].as_str(), c[1].as_str())).collect();
     if let Some(o) = options.keys().find(|o| !["--data", "--user", "--tflite", "--model", "--listen", "--camera"].contains(o)) {
@@ -46,17 +47,22 @@ fn start() -> Result<()> {
             let mut p = String::new();
             io::stdin().read_line(&mut p)?;
             let hash = web::hash_password(p.trim_end_matches(['\r', '\n']))?;
-            let mut users = web::load_users(&data)?;
-            users.insert(user, hash);
-            web::save_users(&data, &users)?;
+            web::update_users(&data, |users| { users.insert(user, hash); Ok(true) })?;
             println!("saved; if the camera is running, restart it to end older logins");
             Ok(())
         }
         "remove-user" => {
-            let mut users = web::load_users(&data)?;
-            users.remove(&need("--user")?).ok_or("no such user")?;
-            web::save_users(&data, &users)?;
+            let user = need("--user")?;
+            web::update_users(&data, |users| {
+                users.remove(&user).ok_or("no such user")?;
+                if users.is_empty() { return Err("that is the only login; add another one before removing it".into()) }
+                Ok(true)
+            })?;
             println!("removed; if the camera is running, restart it to end older logins");
+            Ok(())
+        }
+        "count-users" => {
+            println!("{}", web::load_users(&data)?.len());
             Ok(())
         }
         "run" => {

@@ -29,7 +29,9 @@ install -m 755 coral-cam-user /usr/local/sbin/
 install -m 644 "${units[@]}" /etc/systemd/system/
 systemctl daemon-reload
 
-if [ ! -s "$data/users.json" ]; then
+users="$(runuser -u coral-cam -- "$opt/coral-security-cam" count-users --data "$data")" ||
+  { echo "The logins couldn't be read. Fix that, then run the installer again." >&2; exit 1; }
+if [ "$users" = 0 ]; then
   read -rp "Name for logging in to the camera's website [admin]: " name
   /usr/local/sbin/coral-cam-user "${name:-admin}"
 fi

@@ -16,7 +16,9 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
+use std::fs::File;
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, lchown};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_stream::{StreamExt, wrappers::WatchStream};
@@ -36,8 +38,6 @@ const MIN_PASSWORD: usize = 10;
 pub struct Web {
     app: Arc<App>,
     sessions: Mutex<HashMap<String, Session>>,
-    /// Held while the file with the accounts is changed.
-    accounts: Mutex<()>,
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 type Shared = State<Arc<Web>>;
@@ -90,15 +90,35 @@ pub fn hash_password(password: &str) -> Result<String> {
 pub type Users = BTreeMap<String, String>;
 
 pub fn load_users(data: &std::path::Path) -> Result<Users> {
-    match std::fs::read(data.join("users.json")) {
-        Ok(b) => Ok(serde_json::from_slice(&b)?),
+    let file = data.join("users.json");
+    match std::fs::read(&file) {
+        Ok(b) => Ok(serde_json::from_slice(&b).map_err(|e| format!("{} is damaged and was left as it is: {e}", file.display()))?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Users::new()),
         Err(e) => Err(e.into()),
     }
 }
 
-pub fn save_users(data: &std::path::Path, users: &Users) -> Result<()> {
-    write_atomic(&data.join("users.json"), &serde_json::to_vec_pretty(users)?)
+/// Changes the accounts, one writer at a time: the command line and the running website are separate processes,
+/// so they share a lock file. `change` gets the accounts as they are now; they are saved only if it returns true.
+pub fn update_users(data: &std::path::Path, change: impl FnOnce(&mut Users) -> Result<bool>) -> Result<bool> {
+    let lock_file = data.join("users.lock");
+    let lock = File::options().read(true).append(true).create(true).mode(0o600).open(&lock_file)?;
+    give_to_owner(data, &lock_file)?;
+    lock.lock()?; // released when the file is closed
+    let mut users = load_users(data)?;
+    if !change(&mut users)? { return Ok(false) }
+    let file = data.join("users.json");
+    write_atomic(&file, &serde_json::to_vec_pretty(&users)?)?;
+    give_to_owner(data, &file)?;
+    Ok(true)
+}
+
+/// Files made by root would lock out the service's user, so they get the data directory's owner.
+/// lchown, so that a link put there can't redirect this to another file.
+fn give_to_owner(data: &std::path::Path, file: &std::path::Path) -> Result<()> {
+    let (dir, now) = (std::fs::metadata(data)?, std::fs::symlink_metadata(file)?);
+    if (now.uid(), now.gid()) != (dir.uid(), dir.gid()) { lchown(file, Some(dir.uid()), Some(dir.gid()))? }
+    Ok(())
 }
 
 /// Takes equally long for unknown users, so that names can't be guessed.
@@ -125,7 +145,7 @@ fn wait_after(failures: u32) -> Duration {
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    let web = Arc::new(Web { app, sessions: Mutex::default(), accounts: Mutex::default(), failures: Mutex::default() });
+    let web = Arc::new(Web { app, sessions: Mutex::default(), failures: Mutex::default() });
     let private = Router::new()
         .route("/api/session", get(|Extension(c): Extension<Current>| async move { Json(json!({ "user": c.user })) }))
         .route("/api/password", put(change_password))
@@ -225,15 +245,11 @@ async fn change_password(State(web): Shared, ConnectInfo(from): ConnectInfo<Sock
     web.count_try(from.ip())?;
     let (w, user) = (web.clone(), me.user.clone());
     let changed = tokio::task::spawn_blocking(move || {
-        let _accounts = w.accounts.lock().unwrap();
-        let change = || -> Result<bool> {
-            let mut users = load_users(&w.app.data)?;
-            if !login_ok(&users, &user, &body.current) { return Ok(false) }
+        update_users(&w.app.data, |users| {
+            if !login_ok(users, &user, &body.current) { return Ok(false) }
             users.insert(user, hash_password(&body.new)?);
-            save_users(&w.app.data, &users)?;
             Ok(true)
-        };
-        change().map_err(|e| e.to_string())
+        }).map_err(|e| e.to_string())
     }).await.map_err(internal)?.map_err(internal)?;
     // not 401, which would mean that the login has ended
     if !changed { return Err(ApiError(StatusCode::FORBIDDEN, "The current password is wrong".into())) }
@@ -344,9 +360,14 @@ mod tests {
         let store = Store::open(&data.join("visits")).unwrap();
         store.add(Visit { id: 5, end: Some(9), people: 1, clip_seconds: Some(1.0) }).unwrap();
         std::fs::write(store.path(5).join("clip.mp4"), b"0123456789").unwrap();
-        save_users(&data, &Users::from([("ann".into(), hash_password("correct horse").unwrap())])).unwrap();
+        add_user(&data, "ann", "correct horse");
         let app = App { gate: crate::gate::Gate::new(&Settings::default()), settings: Default::default(), store, mail: Mail::open(&data).unwrap(), setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, stop: Default::default() };
         Arc::new(app)
+    }
+
+    fn add_user(data: &std::path::Path, name: &str, password: &str) {
+        let hash = hash_password(password).unwrap();
+        update_users(data, |users| { users.insert(name.into(), hash); Ok(true) }).unwrap();
     }
 
     async fn send(r: &Router, method: &str, path: &str, cookie: &str, origin: Option<&str>, body: &str) -> Response {
@@ -442,6 +463,51 @@ mod tests {
         assert!(rest.expect("the stream should end").unwrap().is_empty());
         assert!(log_in(&r, "correct horse").await.is_none());
         assert!(log_in(&r, "battery staple").await.is_some());
+    }
+
+    /// The command line adds a user while the website is changing a password.
+    #[tokio::test]
+    async fn password_change_waits_for_other_writers() {
+        let app = server_app("web-test-7");
+        let r = router(app.clone());
+        let c = log_in(&r, "correct horse").await.unwrap();
+        let (locked, ready) = std::sync::mpsc::channel();
+        let data = app.data.clone();
+        let other = std::thread::spawn(move || update_users(&data, |users| {
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            users.insert("bob".into(), "hash".into());
+            Ok(true)
+        }).unwrap());
+        ready.recv().unwrap();
+        assert_eq!(send(&r, "PUT", "/api/password", &c, HERE, r#"{"current":"correct horse","new":"battery staple"}"#).await.status(), 204);
+        other.join().unwrap();
+        let users = load_users(&app.data).unwrap();
+        assert_eq!(users["bob"], "hash");
+        assert!(password_ok(&users["ann"], "battery staple"));
+    }
+
+    #[test]
+    fn concurrent_account_changes_are_all_kept() {
+        let data = crate::test_dir().join("web-test-8");
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        std::thread::scope(|s| for i in 0..20 {
+            let data = &data;
+            s.spawn(move || update_users(data, |users| { users.insert(format!("user{i}"), "hash".into()); Ok(true) }).unwrap());
+        });
+        assert_eq!(load_users(&data).unwrap().len(), 20);
+    }
+
+    #[test]
+    fn damaged_accounts_are_reported_and_left_alone() {
+        let data = crate::test_dir().join("web-test-9");
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("users.json"), "{broken").unwrap();
+        let e = update_users(&data, |_| Ok(true)).unwrap_err();
+        assert!(e.to_string().contains("users.json is damaged"), "{e}");
+        assert_eq!(std::fs::read(data.join("users.json")).unwrap(), b"{broken");
     }
 
     #[tokio::test]
