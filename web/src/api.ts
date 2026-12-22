@@ -34,16 +34,20 @@ let loggedOut = () => {}
 /** Called whenever the camera says the session is over. */
 export const onLoggedOut = (f: () => void) => { loggedOut = f }
 
-export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
+const unreachable = "Can't reach the camera"
+
+/** `timeout` in ms gives up on an answer that doesn't come. */
+export async function api<T = void>(method: string, path: string, body?: unknown, timeout?: number): Promise<T> {
   let res: Response
   try {
     res = await fetch('/api/' + path, {
       method,
       headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: timeout === undefined ? undefined : AbortSignal.timeout(timeout),
     })
   } catch {
-    throw new ApiError(0, "Can't reach the camera")
+    throw new ApiError(0, unreachable)
   }
   if (!res.ok) {
     if (res.status === 401 && path !== 'login') loggedOut()
@@ -52,7 +56,8 @@ export async function api<T = void>(method: string, path: string, body?: unknown
     try { message = (JSON.parse(text) as { error: string }).error } catch { /* plain text */ }
     throw new ApiError(res.status, message || `Error ${res.status}`)
   }
-  return (res.status === 204 ? undefined : await res.json()) as T
+  if (res.status === 204) return undefined as T
+  try { return await res.json() as T } catch { throw new ApiError(0, unreachable) }
 }
 
 export const message = (e: unknown) => (e instanceof Error ? e.message : String(e))

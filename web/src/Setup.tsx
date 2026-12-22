@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, message, people, type Settings, type SetupState, type Status, type Zone } from './api'
 import { Row, Sureness, Switch } from './controls'
 import { Boxes, LivePicture } from './Live'
@@ -7,6 +7,7 @@ import { Zones } from './Settings'
 const STEPS = [['idle', 'Aim'], ['learning', 'Leave'], ['done', 'Review'], ['walk', 'Walk']] as const
 
 type Act = (action: object) => Promise<void>
+const TIMEOUT = 10_000
 
 function Start({ act }: { act: Act }) {
   const [minutes, setMinutes] = useState(5)
@@ -88,7 +89,7 @@ function Review({ state, act }: { state: Extract<SetupState, { phase: 'done' }>;
   )
 }
 
-function Walk({ status, done }: { status?: Status; done: () => void }) {
+function Walk({ status, done, busy, error }: { status?: Status; done: () => void; busy: boolean; error: string }) {
   const [dots, setDots] = useState<{ x: number; y: number }[]>([])
   const seen = status?.people.filter(p => !p.ignored) ?? []
   useEffect(() => {
@@ -107,8 +108,10 @@ function Walk({ status, done }: { status?: Status; done: () => void }) {
       </div>
       <p role="status">{seen.length ? `${people(seen.length)} in view` : 'Nobody in view'}</p>
       <p className="quiet">If it misses you, lower "How sure to be that it's a person" in Settings or remove an ignored area there. Recording stays paused for up to 10 minutes.</p>
+      {/* beside the button, which is far down on a phone */}
+      <p role="alert" className="error">{error}</p>
       <div className="actions">
-        <button className="primary" onClick={done}>Finish</button>
+        <button className="primary" disabled={busy} onClick={done}>{busy ? 'Finishing…' : error ? 'Try finishing again' : 'Finish'}</button>
         <button onClick={() => setDots([])}>Clear dots</button>
       </div>
     </>
@@ -117,28 +120,61 @@ function Walk({ status, done }: { status?: Status; done: () => void }) {
 
 export function SetupPage({ status, finish }: { status?: Status; finish: () => void }) {
   const [state, setState] = useState<SetupState>()
-  const [error, setError] = useState('')
+  const [offline, setOffline] = useState('')
+  /** Why the last action failed. Stays while the camera is still in the phase it was tried in. */
+  const [failed, setFailed] = useState<{ text: string; phase?: SetupState['phase'] }>()
+  const [busy, setBusy] = useState(false)
+  /** Finish was pressed: leave once the camera says that setup is over. */
+  const [leaving, setLeaving] = useState(false)
+  const [walkEnded, setWalkEnded] = useState(false)
+  // requests are numbered to ignore answers that are older than the one shown
+  const sent = useRef(0)
+  const shown = useRef(0)
+  const phase = state?.phase
   const act: Act = async action => {
-    try { setState(await api<SetupState>('POST', 'setup', action)); setError('') } catch (e) { setError(message(e)) }
+    setBusy(true); setFailed(undefined)
+    try {
+      const s = await api<SetupState>('POST', 'setup', action, TIMEOUT)
+      // whatever was asked before this answer is out of date
+      shown.current = ++sent.current
+      setState(s)
+    } catch (e) { setFailed({ text: message(e), phase }) }
+    setBusy(false)
   }
   useEffect(() => {
-    const load = () => api<SetupState>('GET', 'setup').then(s => {
-      setState(s); setError('')
-    }, e => setError(message(e)))
+    const load = () => {
+      const n = ++sent.current
+      api<SetupState>('GET', 'setup', undefined, TIMEOUT).then(s => {
+        if (n < shown.current) return
+        shown.current = n
+        setState(s); setOffline('')
+      }, e => { if (n >= shown.current) setOffline(message(e)) })
+    }
     load()
     const t = setInterval(load, 3000)
     return () => clearInterval(t)
   }, [])
+  useEffect(() => { if (leaving && phase === 'idle') finish() }, [leaving, phase])
+  const last = useRef(phase)
+  useEffect(() => {
+    setFailed(f => (f?.phase === phase ? f : undefined))
+    // the camera ends the walk test by itself after 10 minutes
+    setWalkEnded(last.current === 'walk' && phase === 'idle')
+    if (phase === 'learning' || phase === 'done') setLeaving(false)
+    last.current = phase
+  }, [phase])
+  const error = failed && failed.phase === phase ? failed.text : ''
   return (
     <section className="setup">
       {state && <ol className="steps">
         {STEPS.map(([phase, name]) => <li key={phase} aria-current={phase === state.phase ? 'step' : undefined}>{name}</li>)}
       </ol>}
-      <p role="alert" className="error">{error}</p>
+      <p role="alert" className="error">{(state?.phase !== 'walk' && error) || offline}</p>
+      {walkEnded && !leaving && <p role="status">The walk test has ended, so recording is no longer paused.</p>}
       {state?.phase === 'idle' && <Start act={act} />}
       {state?.phase === 'learning' && <Learning state={state} act={act} />}
       {state?.phase === 'done' && <Review state={state} act={act} />}
-      {state?.phase === 'walk' && <Walk status={status} done={() => act({ action: 'stop' }).then(finish)} />}
+      {state?.phase === 'walk' && <Walk status={status} busy={busy} error={error} done={() => { setLeaving(true); act({ action: 'stop' }) }} />}
     </section>
   )
 }
