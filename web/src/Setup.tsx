@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, message, people, type Settings, type SetupState, type Status, type Zone } from './api'
-import { Row, Sureness, Switch } from './controls'
+import { ApiError, api, message, people, same, saveSettings, type Settings, type SetupState, type Status, type Zone } from './api'
+import { Conflict, Row, Sureness, Switch } from './controls'
 import { Boxes, LivePicture } from './Live'
 import { Zones } from './Settings'
 
@@ -59,7 +59,27 @@ function Review({ state, act }: { state: Extract<SetupState, { phase: 'done' }>;
   const [threshold, setThreshold] = useState(suggestion.threshold)
   const [zones, setZones] = useState<Zone[]>(suggestion.ignore)
   const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  /** The settings as they were when the suggestion was shown. */
+  const [seen, setSeen] = useState<Settings>()
+  const [conflict, setConflict] = useState<Settings>()
+  const load = () => api<Settings>('GET', 'settings', undefined, TIMEOUT).then(v => { setSeen(v); setError('') }, e => setError(message(e)))
+  useEffect(() => { load() }, [])
   const percent = (v: number) => `${Math.round(v * 100)}%`
+  const unmarked = seen?.ignore.filter(a => !zones.some(z => same(a, z))) ?? []
+  const save = async (base: Settings) => {
+    setBusy(true); setError(''); setConflict(undefined)
+    try {
+      setSeen(await saveSettings(base, { threshold, ignore: zones }))
+      // if the answer to an earlier try got lost, the walk has started already
+      if ((await api<SetupState>('GET', 'setup', undefined, TIMEOUT)).phase !== 'walk') await act({ action: 'walk' })
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        try { setConflict(await api<Settings>('GET', 'settings', undefined, TIMEOUT)) } catch (e) { setError(message(e)) }
+      } else setError(message(e))
+    }
+    setBusy(false)
+  }
   return (
     <>
       <h1>Suggested settings</h1>
@@ -73,16 +93,18 @@ function Review({ state, act }: { state: Extract<SetupState, { phase: 'done' }>;
       </p>
       <Zones zones={zones} change={setZones} />
       <p className="quiet">Drag on the picture to add an area.</p>
+      {unmarked.length > 0 && <div className="actions">
+        <p className="quiet">Saving stops ignoring {unmarked.length === 1 ? 'an area that is' : `${unmarked.length} areas that are`} ignored now.</p>
+        <button type="button" onClick={() => setZones([...zones, ...unmarked])}>Keep {unmarked.length === 1 ? 'it' : 'them'}</button>
+      </div>}
       <div className="group"><Sureness value={threshold} change={setThreshold} /></div>
+      {conflict && <Conflict names="how sure to be that it's a person or the ignored areas"
+        mine={() => save(conflict)}
+        theirs={() => { setThreshold(conflict.threshold); setZones(conflict.ignore); setSeen(conflict); setConflict(undefined) }} />}
       <p role="alert" className="error">{error}</p>
       <div className="actions">
-        <button className={suggestion.not_empty ? '' : 'primary'} onClick={async () => {
-          try {
-            const now = await api<Settings>('GET', 'settings')
-            await api('PUT', 'settings', { ...now, threshold, ignore: zones })
-            await act({ action: 'walk' })
-          } catch (e) { setError(message(e)) }
-        }}>Save and test by walking around</button>
+        {seen ? <button className={suggestion.not_empty ? '' : 'primary'} disabled={busy} onClick={() => save(seen)}>Save and test by walking around</button>
+          : <button disabled={!error} onClick={load}>{error ? 'Try again' : 'Loading…'}</button>}
         <button className={suggestion.not_empty ? 'primary' : ''} onClick={() => act({ action: 'stop' })}>Start again</button>
       </div>
     </>

@@ -1,6 +1,6 @@
 //! HTTPS server: login, live view, visits, settings and the web interface.
 
-use crate::{Result, mail::Config, pipeline::{App, now_ms}, settings::{Settings, write_atomic}, setup::Setup};
+use crate::{Result, mail::Config, pipeline::{App, now_ms}, settings::{Edit, Rejected, Settings, write_atomic}, setup::Setup};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Extension, Json, Router,
@@ -289,10 +289,18 @@ async fn delete_visit(State(web): Shared, Path(id): Path<i64>) -> Api<StatusCode
     if found { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError(StatusCode::NOT_FOUND, "No finished visit with this id".into())) }
 }
 
-async fn save_settings(State(web): Shared, Json(new): Json<Settings>) -> Api<Json<Settings>> {
-    new.check().map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-    // hold the lock so that file and memory agree
+async fn save_settings(State(web): Shared, Json(body): Json<serde_json::Value>) -> Api<Json<Settings>> {
+    // older pages send all settings, which can't be told apart from a stale copy
+    if body.get("changes").is_none() {
+        return Err(ApiError(StatusCode::CONFLICT, "This page is out of date. Reload it, then save again.".into()));
+    }
+    let edit: Edit = serde_json::from_value(body).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    // hold the lock so that nothing changes between merging and saving, and file and memory agree
     let mut current = web.app.settings.write().unwrap();
+    let new = current.edited(&edit).map_err(|e| match e {
+        Rejected::Stale => ApiError(StatusCode::CONFLICT, "These settings were changed somewhere else".into()),
+        Rejected::Invalid(why) => ApiError(StatusCode::BAD_REQUEST, why),
+    })?;
     let data = serde_json::to_vec_pretty(&new).map_err(internal)?;
     write_atomic(&web.app.data.join("settings.json"), &data).map_err(internal)?;
     *current = new.clone();
@@ -406,8 +414,8 @@ mod tests {
         assert_eq!(axum::body::to_bytes(part.into_body(), 100).await.unwrap(), "234");
         assert_eq!(send(&r, "GET", "/api/visits/5/visit.json", c, None, "").await.status(), 404);
         assert_eq!(send(&r, "GET", "/api/visits/5/..%2f..%2fsettings.json", c, None, "").await.status(), 404);
-        assert_eq!(send(&r, "PUT", "/api/settings", c, HERE, r#"{"threshold":7}"#).await.status(), 400);
-        assert_eq!(send(&r, "PUT", "/api/settings", c, HERE, r#"{"threshold":0.5}"#).await.status(), 200);
+        assert_eq!(send(&r, "PUT", "/api/settings", c, HERE, r#"{"base":{"threshold":0.5},"changes":{"threshold":7}}"#).await.status(), 400);
+        assert_eq!(send(&r, "PUT", "/api/settings", c, HERE, r#"{"base":{"threshold":0.5},"changes":{"threshold":0.5}}"#).await.status(), 200);
         assert_eq!(send(&r, "POST", "/api/setup", c, HERE, r#"{"action":"learn","minutes":99,"keep":true}"#).await.status(), 400);
         for (action, phase) in [(r#"{"action":"learn","minutes":5,"keep":true}"#, "learning"), (r#"{"action":"walk"}"#, "walk"), (r#"{"action":"stop"}"#, "idle")] {
             let state = send(&r, "POST", "/api/setup", c, HERE, action).await;
@@ -437,11 +445,38 @@ mod tests {
         let c = log_in(&r, "correct horse").await.unwrap();
         let mut period = app.gate.check(now_ms());
         // each change counts, even if no picture is taken in between
-        for (method, path, off, on) in [("PUT", "/api/settings", r#"{"armed":false}"#, r#"{"armed":true}"#),
+        for (method, path, off, on) in [("PUT", "/api/settings", r#"{"base":{"armed":true},"changes":{"armed":false}}"#, r#"{"base":{"armed":false},"changes":{"armed":true}}"#),
             ("POST", "/api/setup", r#"{"action":"walk"}"#, r#"{"action":"stop"}"#), ("POST", "/api/setup", r#"{"action":"learn","minutes":5,"keep":true}"#, r#"{"action":"stop"}"#)] {
             for body in [off, on] { assert_eq!(send(&r, method, path, &c, HERE, body).await.status(), 200) }
             assert_eq!(app.gate.check(now_ms()), period + 2, "{off}");
             period += 2;
+        }
+    }
+
+    #[tokio::test]
+    async fn saves_edits_without_overwriting_newer_settings() {
+        let app = server_app("web-test-7");
+        let r = router(app.clone());
+        let c = log_in(&r, "correct horse").await.unwrap();
+        let file = app.data.join("settings.json");
+        let put = async |body: &str| send(&r, "PUT", "/api/settings", &c, HERE, body).await.status();
+        assert_eq!(put(r#"{"base":{"max_clip":60},"changes":{"max_clip":90}}"#).await, 200);
+        // a second page that loaded before that change
+        assert_eq!(put(r#"{"base":{"empty_after":30},"changes":{"empty_after":45}}"#).await, 200);
+        let saved = Settings::load(&file).unwrap();
+        assert_eq!((saved.max_clip, saved.empty_after), (90, 45));
+        // refused requests change neither the file nor what is in use
+        for (body, status) in [
+            (r#"{"base":{"max_clip":60},"changes":{"max_clip":120}}"#, 409),
+            (r#"{"base":{"max_clip":90},"changes":{"max_clip":1}}"#, 400),
+            (r#"{"changes":{"max_clip":120}}"#, 400),
+            // whole documents, as older pages send them
+            (r#"{"max_clip":60}"#, 409),
+            (&serde_json::to_string(&Settings::default()).unwrap(), 409),
+        ] {
+            assert_eq!(put(body).await, status, "{body}");
+            assert_eq!(Settings::load(&file).unwrap(), saved, "{body}");
+            assert_eq!(*app.settings.read().unwrap(), saved, "{body}");
         }
     }
 

@@ -2,6 +2,7 @@
 
 use crate::{Result, detect::Detection, schedule::Schedule};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -46,7 +47,45 @@ impl Default for Settings {
     }
 }
 
+/// Some settings to change, with the values their sender saw before editing
+/// them. Both are needed to tell an edit from a stale copy.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edit { base: Map<String, Value>, changes: Map<String, Value> }
+
+#[derive(Debug, PartialEq)]
+pub enum Rejected {
+    /// A setting was changed to something else since the sender saw it.
+    Stale,
+    Invalid(String),
+}
+
 impl Settings {
+    /// These settings with an edit applied to them, checked as a whole.
+    pub fn edited(&self, edit: &Edit) -> std::result::Result<Self, Rejected> {
+        let invalid = |e: &dyn std::fmt::Display| Rejected::Invalid(e.to_string());
+        if edit.changes.keys().any(|k| !edit.base.contains_key(k)) { return Err(Rejected::Invalid("A change needs the value it was based on".into())) }
+        let parse = |fields: Map<String, Value>| serde_json::from_value::<Self>(fields.into()).map_err(|e| invalid(&e));
+        let fields = |s: &Self| match serde_json::to_value(s) { Ok(Value::Object(m)) => Ok(m), _ => Err(Rejected::Invalid("Bad settings".into())) };
+        let now = fields(self)?;
+        // read through the same types, so that equal numbers compare as equal
+        let typed = |over: &Map<String, Value>| {
+            let mut all = now.clone();
+            all.extend(over.clone());
+            fields(&parse(all)?)
+        };
+        let (base, new) = (typed(&edit.base)?, typed(&edit.changes)?);
+        let mut merged = now.clone();
+        for k in edit.changes.keys() {
+            // the same new value is fine: a repeat after a lost answer, or two who agree
+            if now[k] != base[k] && now[k] != new[k] { return Err(Rejected::Stale) }
+            merged.insert(k.clone(), new[k].clone());
+        }
+        let merged = parse(merged)?;
+        merged.check().map_err(|e| invalid(&e))?;
+        Ok(merged)
+    }
+
     pub const MAX_ZONES: usize = 20;
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -116,5 +155,39 @@ mod tests {
         s.threshold = f32::NAN;
         assert!(s.check().is_err());
         assert!(serde_json::from_str::<Settings>(r#"{"armed":false}"#).is_ok_and(|s| !s.armed && s.empty_after == 30));
+    }
+
+    fn edit(base: Value, changes: Value) -> Edit {
+        serde_json::from_value(serde_json::json!({ "base": base, "changes": changes })).unwrap()
+    }
+
+    #[test]
+    fn edits_merge_with_newer_changes_to_other_fields() {
+        let now = Settings { max_clip: 90, threshold: 0.35, ..Settings::default() };
+        // the sender still believes in a clip of 60 seconds, but doesn't change it
+        let new = now.edited(&edit(serde_json::json!({ "empty_after": 30, "max_clip": 60 }), serde_json::json!({ "empty_after": 45 }))).unwrap();
+        assert_eq!(new, Settings { empty_after: 45, ..now.clone() });
+        // fractions are equal although they are stored less precisely than sent
+        let new = now.edited(&edit(serde_json::json!({ "threshold": 0.35 }), serde_json::json!({ "threshold": 0.7 }))).unwrap();
+        assert_eq!(new.threshold, 0.7);
+    }
+
+    #[test]
+    fn stale_edits_of_the_same_field_are_refused_unless_they_agree() {
+        let now = Settings { max_clip: 90, ..Settings::default() };
+        let base = serde_json::json!({ "max_clip": 60, "empty_after": 30 });
+        assert_eq!(now.edited(&edit(base.clone(), serde_json::json!({ "max_clip": 120, "empty_after": 45 }))), Err(Rejected::Stale));
+        assert_eq!(now.edited(&edit(base, serde_json::json!({ "max_clip": 90 }))), Ok(now.clone()));
+    }
+
+    #[test]
+    fn edits_with_invalid_results_are_refused() {
+        let now = Settings { storage_mb: 200, daily_mb: 100, ..Settings::default() };
+        let invalid = |base, changes| matches!(now.edited(&edit(base, changes)), Err(Rejected::Invalid(_)));
+        // valid for the sender, who saw more space, but not together with what is saved now
+        assert!(invalid(serde_json::json!({ "daily_mb": 100, "storage_mb": 1000 }), serde_json::json!({ "daily_mb": 500 })));
+        assert!(invalid(serde_json::json!({}), serde_json::json!({ "max_clip": 90 })));
+        assert!(invalid(serde_json::json!({ "colour": 1 }), serde_json::json!({ "colour": 2 })));
+        assert!(invalid(serde_json::json!({ "max_clip": 60 }), serde_json::json!({ "max_clip": "long" })));
     }
 }

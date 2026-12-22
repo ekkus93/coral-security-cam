@@ -11,6 +11,17 @@ export const Row = ({ label, help, children }: { label: string; help?: string; c
 export const Switch = ({ checked, change }: { checked: boolean; change: (on: boolean) => void }) =>
   <input type="checkbox" role="switch" className="switch" checked={checked} onChange={e => change(e.target.checked)} />
 
+/** Shown when settings were changed elsewhere while being edited here. */
+export const Conflict = ({ names, mine, theirs }: { names: string; mine: () => void; theirs: () => void }) => (
+  <div className="warning" role="alert">
+    <p>Changed somewhere else while you were editing: {names}. Your changes are still here.</p>
+    <div className="actions">
+      <button type="button" onClick={mine}>Save mine anyway</button>
+      <button type="button" onClick={theirs}>Use the newer values</button>
+    </div>
+  </div>
+)
+
 function Slider({ label, help, shown, value, min, max, step, change }: {
   label: string; help: string; shown: string; value: number; min: number; max: number; step: number; change: (v: number) => void
 }) {

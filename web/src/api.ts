@@ -60,6 +60,14 @@ export async function api<T = void>(method: string, path: string, body?: unknown
   try { return await res.json() as T } catch { throw new ApiError(0, unreachable) }
 }
 
+export const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+
+/** Changes only these settings. The camera refuses if one of them is no longer as `seen`. */
+export function saveSettings(seen: Settings, changes: Partial<Settings>) {
+  const base = Object.fromEntries((Object.keys(changes) as (keyof Settings)[]).map(k => [k, seen[k]]))
+  return api<Settings>('PUT', 'settings', { base, changes }, 15_000)
+}
+
 export const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 export const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 export function day(ms: number) {

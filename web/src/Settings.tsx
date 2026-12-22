@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from 'react'
-import { api, message, timezone, type Settings, type Zone } from './api'
-import { Row, SmallestPerson, Sureness, Switch } from './controls'
+import { ApiError, api, message, same, saveSettings, timezone, type Settings, type Zone } from './api'
+import { Conflict, Row, SmallestPerson, Sureness, Switch } from './controls'
 import { EmailSettings } from './EmailSettings'
 import { Icon, type IconName } from './Icon'
 import { PasswordSettings } from './Password'
@@ -57,7 +57,25 @@ const FIELDS = {
 } as const satisfies Partial<Record<Section, readonly (keyof Settings)[]>>
 type Saved = keyof typeof FIELDS
 
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+const NAMES: Record<keyof Settings, string> = {
+  armed: 'record visits', schedule: 'recording hours', empty_after: 'when a visit ends', max_clip: 'longest clip',
+  daily_mb: 'video per 24 hours', storage_mb: 'space for visits',
+  threshold: "how sure to be that it's a person", min_size: 'smallest person', ignore: 'ignored areas',
+}
+
+/** `saved` is what the edits in `draft` were made to. */
+type Edits = { saved: Settings; draft: Settings }
+const copy = <K extends keyof Settings>(to: Settings, from: Settings, k: K) => { to[k] = from[k] }
+/** Moves to newer settings. Unsaved changes stay, with what they were based on, so that the camera can see a conflict. */
+function rebase({ saved, draft }: Edits, now: Settings): Edits {
+  const next = { saved: { ...now }, draft: { ...now } }
+  for (const f of Object.keys(now) as (keyof Settings)[]) {
+    if (same(draft[f], saved[f]) || same(draft[f], now[f])) continue
+    copy(next.saved, saved, f)
+    copy(next.draft, draft, f)
+  }
+  return next
+}
 const wideScreen = matchMedia('(min-width: 60rem)')
 const useWide = () => useSyncExternalStore(f => {
   wideScreen.addEventListener('change', f)
@@ -67,14 +85,22 @@ const useWide = () => useSyncExternalStore(f => {
 /** A list of sections with the open one beside it, or one at a time on small screens. */
 export function SettingsPage({ section, open }: { section: string; open: (section: string) => void }) {
   const wide = useWide()
-  const [saved, setSaved] = useState<Settings>()
-  const [s, setS] = useState<Settings>()
+  const [edits, setEdits] = useState<Edits>()
+  const [conflict, setConflict] = useState<{ id: Saved; fields: (keyof Settings)[]; now: Settings }>()
+  const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<{ text: string; bad?: boolean }>()
   const [email, setEmail] = useState('')
   const heading = useRef<HTMLHeadingElement>(null)
-  useEffect(() => { api<Settings>('GET', 'settings').then(v => { setSaved(v); setS(v) }, e => setNote({ text: message(e), bad: true })) }, [])
+  useEffect(() => {
+    let wanted = true
+    api<Settings>('GET', 'settings').then(
+      v => { if (wanted) setEdits({ saved: v, draft: v }) },
+      e => { if (wanted) setNote({ text: message(e), bad: true }) })
+    return () => { wanted = false }
+  }, [])
   useEffect(() => { setNote(undefined); if (section) heading.current?.focus() }, [section])
-  if (!s || !saved) return <><h1>Settings</h1><p role="status">{note?.text ?? 'Loading…'}</p></>
+  if (!edits) return <><h1>Settings</h1><p role="status">{note?.text ?? 'Loading…'}</p></>
+  const { saved, draft: s } = edits
 
   const unsaved = (id: Saved) => FIELDS[id].some(f => !same(s[f], saved[f]))
   const about = (id: Saved, text: string) => (unsaved(id) ? 'Not saved yet' : text)
@@ -88,7 +114,47 @@ export function SettingsPage({ section, open }: { section: string; open: (sectio
   ]
   const current = sections.find(x => x.id === section) ?? (wide ? sections[0] : undefined)
 
-  const set = (change: Partial<Settings>) => { setS({ ...s, ...change }); setNote(undefined) }
+  const set = (change: Partial<Settings>) => {
+    setEdits(e => ({ saved: e!.saved, draft: { ...e!.draft, ...change } }))
+    setNote(undefined)
+  }
+  /** Sends what was changed in one section. Only one save runs at a time, so answers can't arrive out of order. */
+  const save = async (id: Saved, seen: Settings) => {
+    const changes = Object.fromEntries(FIELDS[id].filter(f => !same(s[f], seen[f])).map(f => [f, s[f]])) as Partial<Settings>
+    setBusy(true); setNote(undefined); setConflict(undefined)
+    try {
+      const now = await saveSettings(seen, changes)
+      // what was sent is saved, even if it was edited again while on the way
+      setEdits(e => rebase({ saved: { ...e!.saved, ...changes }, draft: e!.draft }, now))
+      setNote({ text: 'Saved' })
+    } catch (error) {
+      let text = message(error)
+      if (error instanceof ApiError && error.status === 409) {
+        try {
+          const now = await api<Settings>('GET', 'settings', undefined, 15_000)
+          const fields = (Object.keys(changes) as (keyof Settings)[]).filter(f => !same(now[f], seen[f]) && !same(now[f], changes[f]))
+          setEdits(e => rebase({ saved: { ...e!.saved, ...Object.fromEntries(fields.map(f => [f, seen[f]])) }, draft: e!.draft }, now))
+          if (fields.length) { setConflict({ id, fields, now }); text = '' }
+        } catch (e) { text = message(e) }
+      }
+      setNote({ text, bad: true })
+    }
+    setBusy(false)
+  }
+  const resolve = (keepMine: boolean) => {
+    const { id, fields, now } = conflict!
+    const newer = Object.fromEntries(fields.map(f => [f, now[f]])) as Partial<Settings>
+    setConflict(undefined)
+    if (keepMine) {
+      // having seen the newer values, mine replace them
+      const seen = { ...saved, ...newer }
+      setEdits(e => ({ saved: seen, draft: e!.draft }))
+      save(id, seen)
+    } else {
+      setEdits(e => ({ saved: { ...e!.saved, ...newer }, draft: { ...e!.draft, ...newer } }))
+      setNote(undefined)
+    }
+  }
   const number = (key: 'empty_after' | 'max_clip' | 'daily_mb' | 'storage_mb', label: string, unit: string, min: number, max: number, help?: string) => (
     <Row label={label} help={help}>
       <input type="number" required min={min} max={max} value={Number.isNaN(s[key]) ? '' : s[key]}
@@ -96,19 +162,14 @@ export function SettingsPage({ section, open }: { section: string; open: (sectio
     </Row>
   )
   const form = (id: Saved, rows: ReactNode) => (
-    <form className="settings" onSubmit={async e => {
+    <form className="settings" onSubmit={e => {
       e.preventDefault()
-      const mine = Object.fromEntries(FIELDS[id].map(f => [f, s[f]])) as Partial<Settings>
-      try {
-        const now = await api<Settings>('PUT', 'settings', { ...saved, ...mine })
-        setSaved(now)
-        setS(s => ({ ...s!, ...Object.fromEntries(FIELDS[id].map(f => [f, now[f]])) }))
-        setNote({ text: 'Saved' })
-      } catch (e) { setNote({ text: message(e), bad: true }) }
+      save(id, saved)
     }}>
       <div className="group">{rows}</div>
+      {conflict?.id === id && <Conflict names={conflict.fields.map(f => NAMES[f]).join(', ')} mine={() => resolve(true)} theirs={() => resolve(false)} />}
       <div className="actions">
-        <button className="primary">Save</button>
+        <button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>
         <p role="status" className={note?.bad ? 'error' : ''}>{note?.text}</p>
       </div>
     </form>
