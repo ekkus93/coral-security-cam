@@ -1,0 +1,39 @@
+[Unit]
+Description=Room camera
+After=network.target coral-security-cam-firewall.service
+# keep trying for ever; the camera or network may come back
+StartLimitIntervalSec=0
+
+[Service]
+User=coral-cam
+Group=coral-cam
+SupplementaryGroups=video plugdev
+StateDirectory=coral-security-cam
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/coral-security-cam/coral-security-cam run --data /var/lib/coral-security-cam --tflite /opt/coral-security-cam/libtensorflowlite_c.so --model /opt/coral-security-cam/person.tflite --listen 0.0.0.0:8443
+Restart=always
+RestartSec=10
+# closing the camera and finishing the clip takes a few seconds
+TimeoutStopSec=30
+# if memory runs out, end this rather than SSH
+OOMScoreAdjust=500
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

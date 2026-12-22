@@ -1,0 +1,71 @@
+export type Person = { score: number; bbox: [number, number, number, number]; ignored: boolean }
+export type Status = {
+  occupied: boolean; since: number; people: Person[]; recording: boolean; armed: boolean; starts: number | null
+  temperature: number; free_mb: number
+}
+export type Visit = { id: number; end: number | null; people: number; clip_seconds: number | null }
+export type Zone = { x: number; y: number; w: number; h: number }
+/** Minutes since midnight. `to` before `from` ends the next day. */
+export type Hours = { on: boolean; from: number; to: number }
+export type Schedule = { enabled: boolean; days: Hours[]; timezone: string }
+export type Settings = {
+  armed: boolean; schedule: Schedule; threshold: number; ignore: Zone[]; empty_after: number; max_clip: number; daily_mb: number; storage_mb: number
+}
+
+export type EmailConfig = {
+  enabled: boolean; from: string; to: string[]; clip: boolean; gap: number; timezone: string; password?: string
+}
+export type Email = {
+  config: EmailConfig; has_password: boolean; waiting: number
+  status: { last_sent: number | null; error: string | null }
+}
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
+
+let loggedOut = () => {}
+/** Called whenever the camera says the session is over. */
+export const onLoggedOut = (f: () => void) => { loggedOut = f }
+
+export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch('/api/' + path, {
+      method,
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  } catch {
+    throw new ApiError(0, "Can't reach the camera")
+  }
+  if (!res.ok) {
+    if (res.status === 401 && path !== 'login') loggedOut()
+    const text = await res.text()
+    let message = text
+    try { message = (JSON.parse(text) as { error: string }).error } catch { /* plain text */ }
+    throw new ApiError(res.status, message || `Error ${res.status}`)
+  }
+  return (res.status === 204 ? undefined : await res.json()) as T
+}
+
+export const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+export const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+export function day(ms: number) {
+  const d = new Date(ms), today = new Date(), yesterday = new Date()
+  yesterday.setDate(today.getDate() - 1)
+  if (d.toDateString() === today.toDateString()) return 'Today'
+  if (d.toDateString() === yesterday.toDateString()) return 'Yesterday'
+  return d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })
+}
+export function span(ms: number) {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return `${s} s`
+  if (s < 3600) return `${Math.floor(s / 60)} min`
+  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`
+}
+export const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
+/** "6:00 PM" today, "Monday 6:00 PM" otherwise. */
+export const soon = (ms: number) =>
+  (new Date(ms).toDateString() === new Date().toDateString() ? '' : new Date(ms).toLocaleDateString([], { weekday: 'long' }) + ' ') + clock(ms)
+export const people = (n: number) => (n === 1 ? '1 person' : `${n} people`)

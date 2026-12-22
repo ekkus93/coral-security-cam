@@ -1,0 +1,14 @@
+[Unit]
+Description=Allow the room camera's web page on Wi-Fi
+# coral-firewall clears all rules when it (re)starts, so follow it
+After=coral-firewall.service
+PartOf=coral-firewall.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/iptables -w -A INPUT -i wlan0 -p tcp --dport 8443 -j ACCEPT
+ExecStop=-/usr/sbin/iptables -w -D INPUT -i wlan0 -p tcp --dport 8443 -j ACCEPT
+
+[Install]
+WantedBy=multi-user.target

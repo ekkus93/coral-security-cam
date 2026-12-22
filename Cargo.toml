@@ -1,0 +1,26 @@
+[package]
+name = "coral-security-cam"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+argon2 = "0.5"
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"] }
+axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
+getrandom = "0.4.4"
+jiff = "1.1.1"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
+libc = "0.2.192"
+libloading = "0.9.1"
+mime_guess = "2.0.5"
+openh264 = "0.9.10"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rust-embed = "8.14.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["fs"] }
+turbojpeg = { version = "1.6.0", default-features = false, features = ["cmake"] }
