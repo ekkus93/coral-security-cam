@@ -29,13 +29,14 @@ fn stages(lib: &str, jpeg_path: &str) -> Result<()> {
     let mut full = JpegEncoder::new(QUALITY, Chroma::Full)?;
     let mut half = JpegEncoder::new(QUALITY, Chroma::Half)?;
     let mut cam = camera()?;
-    let (dw, dh) = (det.width, det.height);
+    let (dw, dh) = (det.width(), det.height());
     let mut frame = vec![0; cam.frame_len()];
     let mut t: [Vec<Duration>; 7] = Default::default();
     let mut last = None;
     for k in 0..55 {
         let mut copy = Duration::ZERO;
-        cam.next(|f| { let s = Instant::now(); frame.copy_from_slice(f); copy = s.elapsed(); })?;
+        // an incomplete or damaged frame isn't worth measuring
+        if cam.next(|f| if let Some(f) = f { let s = Instant::now(); frame.copy_from_slice(f); copy = s.elapsed(); })? { continue }
         let a = Instant::now();
         yuyv_to_rgb_scaled(&frame, W, H, det.input(), dw, dh);
         let b = Instant::now();
@@ -78,7 +79,7 @@ fn combined(lib: &str, workers: usize, secs: u64) -> Result<()> {
         s.spawn(move || {
             let r = (|| -> Result<()> {
                 let mut det = detector(lib)?;
-                let (dw, dh) = (det.width, det.height);
+                let (dw, dh) = (det.width(), det.height());
                 det.run(0.5)?;
                 tx.send(Done::Ready)?;
                 for (frame, t0) in det_rx {
@@ -129,7 +130,7 @@ fn combined(lib: &str, workers: usize, secs: u64) -> Result<()> {
             let mut index = None;
             let bad = cam.next(|f| {
                 now = Instant::now();
-                if let (true, Some(buf)) = (want, slot) {
+                if let (true, Some(buf), Some(f)) = (want, slot, f) {
                     buf.copy_from_slice(f);
                     index = Some(buf.as_ptr());
                 }

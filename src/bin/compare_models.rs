@@ -43,7 +43,7 @@ fn main() -> Result<()> {
     for path in models {
         let model = Path::new(path).file_stem().unwrap_or_default().to_string_lossy();
         let mut det = Detector::new(lib, path)?;
-        let (w, h) = (det.width, det.height);
+        let (w, h) = (det.width(), det.height());
         let mut times = vec![];
         for method in ["nearest", "average"] {
             if only.as_ref().is_ok_and(|o| o != method) { continue }

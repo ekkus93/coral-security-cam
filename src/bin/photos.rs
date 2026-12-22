@@ -15,7 +15,7 @@ fn main() -> Result<()> {
     let [_, lib, dir, count, gap] = args.as_slice() else { return Err("usage: photos <lib> <dir> <count> <seconds>".into()) };
     let (count, gap) = (count.parse::<u32>()?, Duration::from_secs_f64(gap.parse()?));
     let mut det = Detector::new(lib, MODEL)?;
-    let (w, h) = (det.width, det.height);
+    let (w, h) = (det.width(), det.height());
     let mut enc = JpegEncoder::new(95, Chroma::Full)?;
     let mut cam = Camera::open("/dev/video1", W as u32, H as u32, 30)?;
     let mut frame = vec![0; cam.frame_len()];
@@ -23,7 +23,8 @@ fn main() -> Result<()> {
     let start = Instant::now();
     for n in 0..count {
         while start.elapsed() < gap * n { cam.next(|_| ())?; }
-        cam.next(|f| frame.copy_from_slice(f))?;
+        let mut copied = false;
+        while !copied { cam.next(|f| if let Some(f) = f { frame.copy_from_slice(f); copied = true })?; }
         fs::write(format!("{dir}/{n:02}.jpg"), enc.encode(&frame, W, H)?)?;
         yuyv_to_rgb_scaled(&frame, W, H, det.input(), w, h);
         let people: Vec<String> = det.run(0.3)?.iter().filter(|d| d.class == 0)

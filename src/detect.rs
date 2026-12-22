@@ -9,6 +9,9 @@ use std::ptr::null;
 
 type Ptr = *mut c_void;
 
+const FLOAT32: c_int = 1;
+const UINT8: c_int = 3;
+
 #[derive(Debug, Clone)]
 pub struct Detection {
     /// Zero-based COCO class id (0 = person).
@@ -23,10 +26,10 @@ pub struct Detector {
     options: Ptr,
     delegate: Ptr,
     model: Ptr,
-    input: *mut u8,
+    input: (*mut u8, usize),
     outputs: [(*const f32, usize); 4],
-    pub width: usize,
-    pub height: usize,
+    width: usize,
+    height: usize,
     tflite: Library,
     edgetpu: Library,
 }
@@ -45,6 +48,57 @@ fn load(path: &str) -> Result<Library> {
     Ok(unsafe { Unix::open(Some(path), RTLD_NOW | RTLD_LOCAL | libc::RTLD_NODELETE) }?.into())
 }
 
+/// What TensorFlow Lite says about a tensor, to be checked before using `data`.
+struct Tensor {
+    data: Ptr,
+    kind: c_int,
+    dims: Vec<i32>,
+    bytes: usize,
+}
+
+/// Number of elements of type `T`, if the tensor really holds that many.
+fn elements<T>(t: &Tensor, kind: c_int, name: &str) -> Result<usize> {
+    if t.kind != kind {
+        return Err(format!("{name} has type {}, expected {kind}", t.kind).into());
+    }
+    let n = t.dims.iter().try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok().filter(|d| *d > 0)?))
+        .ok_or_else(|| format!("{name} has invalid dimensions {:?}", t.dims))?;
+    if n.checked_mul(size_of::<T>()) != Some(t.bytes) || t.bytes > isize::MAX as usize {
+        return Err(format!("{name} has {} bytes, not what {:?} needs", t.bytes, t.dims).into());
+    }
+    if t.data.is_null() || !t.data.cast::<T>().is_aligned() {
+        return Err(format!("{name} has no usable data").into());
+    }
+    Ok(n)
+}
+
+/// Width, height, and pointer and length of the only input, an RGB image.
+fn input_image(inputs: &[Option<Tensor>]) -> Result<(usize, usize, (*mut u8, usize))> {
+    let [t] = inputs else { return Err(format!("model has {} inputs, expected 1", inputs.len()).into()) };
+    let t = t.as_ref().ok_or("model input is missing")?;
+    let len = elements::<u8>(t, UINT8, "model input")?;
+    let [1, h, w, 3] = t.dims[..] else { return Err(format!("model input is not an RGB image: {:?}", t.dims).into()) };
+    Ok((w as usize, h as usize, (t.data.cast(), len)))
+}
+
+/// Pointers and lengths of an SSD's outputs: boxes, classes, scores, count.
+fn ssd_outputs(outputs: &[Option<Tensor>]) -> Result<[(*const f32, usize); 4]> {
+    let [Some(a), Some(b), Some(c), Some(d)] = outputs else {
+        return Err("model is not an SSD with postprocessing (4 outputs)".into());
+    };
+    // TF1 models give boxes, classes, scores, count; TF2 ones scores, boxes, count, classes
+    let [boxes, classes, scores, count] = if a.dims.len() == 3 { [a, b, c, d] } else { [b, d, a, c] };
+    let n = match boxes.dims[..] {
+        [1, n, 4] => n,
+        _ => return Err(format!("unexpected model boxes {:?}", boxes.dims).into()),
+    };
+    if classes.dims != [1, n] || scores.dims != [1, n] || count.dims != [1] {
+        return Err(format!("unexpected model outputs {:?} {:?} {:?}", classes.dims, scores.dims, count.dims).into());
+    }
+    let floats = |t: &Tensor| Ok::<_, crate::Error>((t.data.cast_const().cast(), elements::<f32>(t, FLOAT32, "model output")?));
+    Ok([floats(boxes)?, floats(classes)?, floats(scores)?, floats(count)?])
+}
+
 impl Detector {
     pub fn new(tflite_path: &str, model_path: &str) -> Result<Self> {
         let path = CString::new(model_path)?;
@@ -54,7 +108,7 @@ impl Detector {
             let mut d = Self {
                 interpreter: null::<c_void>() as Ptr, options: null::<c_void>() as Ptr,
                 delegate: null::<c_void>() as Ptr, model: null::<c_void>() as Ptr,
-                input: std::ptr::null_mut(), outputs: [(null(), 0); 4], width: 0, height: 0,
+                input: (std::ptr::null_mut(), 0), outputs: [(null(), 0); 4], width: 0, height: 0,
                 tflite: load(tflite_path)?, edgetpu: load("libedgetpu.so.1")?,
             };
             d.model = sym::<unsafe extern "C" fn(*const c_char) -> Ptr>(&d.tflite, "TfLiteModelCreateFromFile")?(path.as_ptr());
@@ -79,49 +133,40 @@ impl Detector {
             let data = sym::<unsafe extern "C" fn(Ptr) -> Ptr>(&d.tflite, "TfLiteTensorData")?;
             let bytes = sym::<unsafe extern "C" fn(Ptr) -> usize>(&d.tflite, "TfLiteTensorByteSize")?;
             let kind = sym::<unsafe extern "C" fn(Ptr) -> c_int>(&d.tflite, "TfLiteTensorType")?;
+            let rank = sym::<unsafe extern "C" fn(Ptr) -> i32>(&d.tflite, "TfLiteTensorNumDims")?;
             let dim = sym::<unsafe extern "C" fn(Ptr, i32) -> i32>(&d.tflite, "TfLiteTensorDim")?;
-            let t = sym::<unsafe extern "C" fn(Ptr, i32) -> Ptr>(&d.tflite, "TfLiteInterpreterGetInputTensor")?(d.interpreter, 0);
-            let (h, w) = (dim(t, 1) as usize, dim(t, 2) as usize);
-            const UINT8: c_int = 3;
-            const FLOAT32: c_int = 1;
-            if kind(t) != UINT8 || bytes(t) != w * h * 3 {
-                return Err("model input is not 8-bit RGB".into());
-            }
-            let input = data(t).cast();
-            let output = sym::<unsafe extern "C" fn(Ptr, i32) -> Ptr>(&d.tflite, "TfLiteInterpreterGetOutputTensor")?;
-            let count = sym::<unsafe extern "C" fn(Ptr) -> i32>(&d.tflite, "TfLiteInterpreterGetOutputTensorCount")?(d.interpreter);
-            if count != 4 {
-                return Err("model is not an SSD with postprocessing".into());
-            }
-            let mut outputs = [(null(), 0); 4];
-            for (i, o) in outputs.iter_mut().enumerate() {
-                let t = output(d.interpreter, i as i32);
-                if kind(t) != FLOAT32 {
-                    return Err("model output is not float".into());
-                }
-                *o = (data(t).cast_const().cast(), bytes(t) / 4);
-            }
-            // TF1 models give boxes, classes, scores, count; TF2 ones scores, boxes, count, classes
-            if outputs[3].1 != 1 {
-                let [scores, boxes, count, classes] = outputs;
-                outputs = [boxes, classes, scores, count];
-            }
-            if outputs[3].1 != 1 || outputs[0].1 != outputs[2].1 * 4 || outputs[1].1 != outputs[2].1 {
-                return Err("unexpected model outputs".into());
-            }
+            let describe = |t: Ptr| (!t.is_null()).then(|| Tensor {
+                data: data(t), kind: kind(t), bytes: bytes(t),
+                // an unknown (-1) or absurd rank gives no dimensions, which no check accepts
+                dims: (0..match rank(t) { n @ 0..=8 => n, _ => 0 }).map(|i| dim(t, i)).collect(),
+            });
+            // asks for no more tensors than there are, and no more than needed to see a wrong count
+            let tensors = |count: &str, get: &str| -> Result<Vec<Option<Tensor>>> {
+                let n = sym::<unsafe extern "C" fn(Ptr) -> i32>(&d.tflite, count)?(d.interpreter);
+                let get = sym::<unsafe extern "C" fn(Ptr, i32) -> Ptr>(&d.tflite, get)?;
+                Ok((0..n.min(5)).map(|i| describe(get(d.interpreter, i))).collect())
+            };
+            let inputs = tensors("TfLiteInterpreterGetInputTensorCount", "TfLiteInterpreterGetInputTensor")?;
+            let (w, h, input) = input_image(&inputs)?;
+            let outputs = ssd_outputs(&tensors("TfLiteInterpreterGetOutputTensorCount", "TfLiteInterpreterGetOutputTensor")?)?;
             (d.width, d.height, d.input, d.outputs) = (w, h, input, outputs);
             Ok(d)
         }
     }
 
+    pub fn width(&self) -> usize { self.width }
+
+    pub fn height(&self) -> usize { self.height }
+
     /// The model's input image (RGB, `width` x `height`), to fill before `run`.
     pub fn input(&mut self) -> &mut [u8] {
-        // SAFETY: size checked in new(); the tensor lives as long as the interpreter.
-        unsafe { std::slice::from_raw_parts_mut(self.input, self.width * self.height * 3) }
+        let (ptr, len) = self.input;
+        // SAFETY: pointer and length checked in new(); the tensor lives as long as the interpreter.
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
     }
 
     pub fn run(&mut self, min_score: f32) -> Result<Vec<Detection>> {
-        // SAFETY: valid interpreter; output pointers and lengths come from its tensors.
+        // SAFETY: valid interpreter; output pointers and lengths were checked in new().
         let [boxes, classes, scores, count] = unsafe {
             if sym::<unsafe extern "C" fn(Ptr) -> c_int>(&self.tflite, "TfLiteInterpreterInvoke")?(self.interpreter) != 0 {
                 return Err("inference failed".into());
@@ -149,6 +194,89 @@ impl Drop for Detector {
                 if !p.is_null() && let Ok(f) = sym::<unsafe extern "C" fn(Ptr)>(lib, name) {
                     f(p);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tensor with consistent metadata; its pointer is never read.
+    fn tensor(kind: c_int, dims: &[i32]) -> Option<Tensor> {
+        let size = if kind == FLOAT32 { 4 } else { 1 };
+        let bytes = dims.iter().map(|&d| d as usize).product::<usize>() * size;
+        Some(Tensor { data: std::ptr::without_provenance_mut(64), kind, dims: dims.to_vec(), bytes })
+    }
+
+    fn floats(shapes: [&[i32]; 4]) -> Vec<Option<Tensor>> { shapes.map(|d| tensor(FLOAT32, d)).into() }
+
+    #[test]
+    fn accepts_an_rgb_input() {
+        let (w, h, (_, len)) = input_image(&[tensor(UINT8, &[1, 300, 320, 3])]).unwrap();
+        assert_eq!((w, h, len), (320, 300, 288_000));
+    }
+
+    #[test]
+    fn rejects_bad_inputs() {
+        let good = || tensor(UINT8, &[1, 2, 2, 3]).unwrap();
+        assert!(input_image(&[]).is_err() && input_image(&[None]).is_err());
+        assert!(input_image(&[Some(good()), Some(good())]).is_err());
+        for dims in [&[][..], &[2, 2, 3], &[2, 2, 2, 3], &[1, 2, 2, 4], &[1, 0, 2, 3], &[1, -1, -2, 3], &[1, 2, 2, 3, 1]] {
+            let t = Tensor { dims: dims.to_vec(), ..good() };
+            assert!(input_image(&[Some(t)]).is_err(), "{dims:?}");
+        }
+        for t in [
+            Tensor { kind: FLOAT32, ..good() },
+            Tensor { bytes: 11, ..good() },
+            Tensor { bytes: 13, ..good() },
+            Tensor { data: std::ptr::null_mut(), ..good() },
+            // the product overflows
+            Tensor { dims: vec![i32::MAX; 4], ..good() },
+        ] {
+            assert!(input_image(&[Some(t)]).is_err());
+        }
+    }
+
+    #[test]
+    fn reads_both_ssd_layouts() {
+        let tf1 = ssd_outputs(&floats([&[1, 20, 4], &[1, 20], &[1, 20], &[1]])).unwrap();
+        assert_eq!(tf1.map(|o| o.1), [80, 20, 20, 1]);
+        // told apart by shape, so that even a single box is no problem
+        for n in [1, 20] {
+            let mut t = floats([&[1, n], &[1, n, 4], &[1], &[1, n]]);
+            for (i, t) in t.iter_mut().enumerate() { t.as_mut().unwrap().data = std::ptr::without_provenance_mut(64 * (i + 1)) }
+            let tf2 = ssd_outputs(&t).unwrap();
+            assert_eq!(tf2.map(|o| o.0.addr() / 64), [2, 4, 1, 3]);
+            assert_eq!(tf2.map(|o| o.1), [n as usize * 4, n as usize, n as usize, 1]);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_outputs() {
+        let good = || floats([&[1, 20, 4], &[1, 20], &[1, 20], &[1]]);
+        assert!(ssd_outputs(&good()[..3]).is_err());
+        let mut five = good();
+        five.push(tensor(FLOAT32, &[1]));
+        assert!(ssd_outputs(&five).is_err());
+        let mut missing = good();
+        missing[2] = None;
+        assert!(ssd_outputs(&missing).is_err());
+        for (i, dims) in [(0, &[1, 20, 5][..]), (0, &[20, 4]), (1, &[1, 19]), (2, &[20]), (3, &[2]), (3, &[])] {
+            let mut t = good();
+            t[i] = tensor(FLOAT32, dims);
+            assert!(ssd_outputs(&t).is_err(), "{i} {dims:?}");
+        }
+        for i in 0..4 {
+            let spoil: [fn(&mut Tensor); 4] = [
+                |t| t.kind = UINT8, |t| t.bytes -= 1, |t| t.data = std::ptr::null_mut(),
+                |t| t.data = std::ptr::without_provenance_mut(65),
+            ];
+            for f in spoil {
+                let mut t = good();
+                f(t[i].as_mut().unwrap());
+                assert!(ssd_outputs(&t).is_err(), "output {i}");
             }
         }
     }

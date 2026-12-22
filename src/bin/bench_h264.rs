@@ -179,7 +179,7 @@ fn combined(lib: &str, secs: u64, encoders: usize, small: bool) -> Result<()> {
         });
         let detect = spawn(scope, &done_tx, 2, || {
             let mut det = Detector::new(lib, MODEL)?;
-            let (w, h) = (det.width, det.height);
+            let (w, h) = (det.width(), det.height());
             Ok(move |f: &[u8]| {
                 let start = Instant::now();
                 yuyv_to_rgb_scaled(f, W, H, det.input(), w, h);
@@ -203,7 +203,10 @@ fn combined(lib: &str, secs: u64, encoders: usize, small: bool) -> Result<()> {
             let wanted = [n % 2 == 0, n % 3 == 0, n % 6 == 0];
             let slot = if wanted.contains(&true) { pool.iter_mut().position(|a| Arc::get_mut(a).is_some()) } else { None };
             let mut buf = slot.and_then(|i| Arc::get_mut(&mut pool[i]));
-            cam.next(|f| if let Some(b) = &mut buf { b.copy_from_slice(f) })?;
+            let mut filled = false;
+            cam.next(|f| if let (Some(f), Some(b)) = (f, &mut buf) { b.copy_from_slice(f); filled = true })?;
+            // an incomplete frame leaves the buffer as it was
+            let slot = slot.filter(|_| filled);
             for (i, tx) in [&h264[(n / 2 / CHUNK) as usize % encoders], &jpeg, &detect].into_iter().enumerate() {
                 let sent = wanted[i] && slot.is_some_and(|s| tx.try_send(pool[s].clone()).is_ok());
                 if wanted[i] && !sent && measuring { dropped[i] += 1 }
@@ -249,7 +252,7 @@ fn main() -> Result<()> {
         let mut cam = Camera::open("/dev/video1", W as u32, H as u32, 30)?;
         for n in 0..75 {
             // skip 45 frames of auto exposure, then keep every second one (15 fps)
-            cam.next(|f| if n >= 45 && n % 2 == 1 {
+            cam.next(|f| if let Some(f) = f && n >= 45 && n % 2 == 1 {
                 let raw = f.to_vec();
                 let mut p = vec![0; W * H * 3 / 2];
                 yuyv_to_planar_420(&raw, W, H, &mut p);

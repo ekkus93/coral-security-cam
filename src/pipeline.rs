@@ -147,7 +147,7 @@ pub fn run(app: Arc<App>, tflite: String, model: String, device: String) -> Resu
             let mut frame = None;
             let damaged = cam.next(|f| {
                 let period = stamp.next(app.gate.check(now_ms()));
-                if to_record || to_live || to_detect {
+                if let Some(f) = f && (to_record || to_live || to_detect) {
                     frame = Some(Arc::new(Frame { data: f.to_vec(), at: Instant::now(), period }));
                 }
             })?;
@@ -187,7 +187,7 @@ fn with_boxes(enc: &mut JpegEncoder, frame: &Frame, boxes: &[[f32; 4]]) -> Resul
 
 fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<Record>, last_seen: &AtomicI64, tflite: &str, model: &str) -> Result<()> {
     let mut det = Detector::new(tflite, model)?;
-    let (w, h) = (det.width, det.height);
+    let (w, h) = (det.width(), det.height());
     let mut watcher = Watcher::new(app, record, last_seen)?;
     for f in frames {
         yuyv_to_rgb_average(&f.data, WIDTH, HEIGHT, det.input(), w, h);
