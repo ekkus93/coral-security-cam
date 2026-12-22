@@ -5,6 +5,7 @@ import { Live } from './Live'
 import { EmailSettings } from './EmailSettings'
 import { SetupPage } from './Setup'
 import { SettingsPage } from './Settings'
+import { ThemeChoice } from './Theme'
 import { Visits } from './Visits'
 import './style.css'
 
@@ -29,6 +30,7 @@ function Login({ done }: { done: () => void }) {
         value={password} onChange={e => setPassword(e.target.value)} />
       <button className="primary" disabled={busy}>{busy ? 'Checking…' : 'Log in'}</button>
       <p role="alert" className="error">{error}</p>
+      <ThemeChoice />
     </form>
   )
 }
@@ -56,6 +58,7 @@ function Camera() {
           <button aria-current={page === 'settings' ? 'page' : undefined} onClick={() => setPage('settings')}>Settings</button>
           <button aria-current={page === 'setup' ? 'page' : undefined} onClick={() => setPage('setup')}>Set up</button>
           <button onClick={() => api('POST', 'logout').then(() => location.reload(), e => alert(message(e)))}>Log out</button>
+          <ThemeChoice />
         </nav>
       </header>
       {!connected && <p role="alert" className="banner">Connection to the camera lost. Trying again…</p>}
