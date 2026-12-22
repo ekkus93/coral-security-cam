@@ -1,11 +1,11 @@
 //! Email alerts through Gmail. Alerts wait in a directory until they are
 //! sent, so they survive network failures and restarts.
 
-use crate::{Result, mp4, pipeline::now_ms, settings::write_atomic};
+use crate::{Result, mp4, pipeline::now_ms, settings::write_atomic, visits::Visit};
 use lettre::{
-    Message, SmtpTransport, Transport,
+    Message, SmtpTransport,
     message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType},
-    transport::smtp::{authentication::Credentials, extension::ClientId, response::{Category, Code, Severity}},
+    transport::smtp::{SUBMISSIONS_PORT, authentication::{Credentials, Mechanism}, client::{SmtpConnection, TlsParameters}, extension::ClientId, response::{Category, Code, Severity}},
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -83,7 +83,7 @@ struct Job {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Reported { from: String, to: Vec<String>, /** The clip was queued. */ clip: bool }
+struct Reported { from: String, to: Vec<String>, /** The clip was queued or isn't wanted. */ clip: bool }
 
 #[derive(Debug, Clone, Default, Serialize)]
 struct Status { last_sent: Option<i64>, error: Option<String> }
@@ -96,7 +96,29 @@ enum Failure {
     Refused(String),
 }
 
-type Send = Box<dyn Fn(&Config, &Message) -> std::result::Result<(), Failure> + std::marker::Send + Sync>;
+/// Asks the last argument right before handing the message over, and returns
+/// false without sending it if the answer is no.
+type Send = Box<dyn Fn(&Config, &Message, &dyn Fn() -> bool) -> std::result::Result<bool, Failure> + std::marker::Send + Sync>;
+
+/// The files of waiting emails.
+#[derive(Default)]
+struct Outbox {
+    jobs: Vec<Job>,
+    /// Can't be read right now.
+    unreadable: Option<String>,
+    /// Look like ours, but don't say reliably what to send to whom.
+    unverified: Vec<PathBuf>,
+    /// Left by an interruption; such an email was never queued.
+    unfinished: Vec<PathBuf>,
+}
+
+/// Something about the files, not the network, keeps an email waiting.
+#[derive(Debug)]
+struct Stuck(String);
+impl std::fmt::Display for Stuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Can't read what belongs to an email: {}", self.0) }
+}
+impl std::error::Error for Stuck {}
 
 struct State { config: Config, status: Status, retry: bool }
 
@@ -122,7 +144,7 @@ impl Mail {
         let mail = Self { data: data.into(), state: Mutex::new(State { config: config.clone(), status: Status::default(), retry: false }), changed: Condvar::new(), send };
         let unknown = mail.tidy(&config)?;
         if unknown > 0 {
-            let e = format!("{unknown} waiting emails from before an update weren't sent, because it isn't certain whom they were for");
+            let e = format!("{unknown} waiting emails weren't sent, because it isn't certain whom they were for");
             eprintln!("email: {e}");
             mail.state.lock().unwrap().status.error = Some(e);
         }
@@ -134,7 +156,7 @@ impl Mail {
         let s = self.state.lock().unwrap();
         let mut config = s.config.clone();
         let has_password = !std::mem::take(&mut config.password).is_empty();
-        serde_json::json!({ "config": config, "has_password": has_password, "waiting": self.waiting(&s.config).len(), "status": s.status })
+        serde_json::json!({ "config": config, "has_password": has_password, "waiting": self.outbox().map_or(0, |o| o.jobs.iter().filter(|j| self.valid(&s.config, j)).count()), "status": s.status })
     }
 
     /// An empty password keeps the old one, but only for the same account.
@@ -145,9 +167,13 @@ impl Mail {
         new.password.retain(|c| !c.is_whitespace());
         if new.password.is_empty() && new.from == s.config.from { new.password.clone_from(&s.config.password) }
         new.check()?;
+        // what the last settings ruled out stays so, even if that failed before
+        self.cancel(&s.config)?;
+        self.forget_clips(&s.config)?;
         write_atomic(&self.data.join("email.json"), &serde_json::to_vec_pretty(&new)?)?;
         s.config = new;
         self.cancel(&s.config)?;
+        self.forget_clips(&s.config)?;
         s.status.error = None;
         s.retry = true;
         self.changed.notify_all();
@@ -162,7 +188,7 @@ impl Mail {
         }
         let text = "This is a test from your room camera. Email alerts can reach you.";
         let message = compose(&config, "Room camera test", text, None)?;
-        (self.send)(&config, &message).map_err(|f| match f { Failure::Later(e) | Failure::Refused(e) => e.into() })
+        (self.send)(&config, &message, &|| true).map(drop).map_err(|f| match f { Failure::Later(e) | Failure::Refused(e) => e.into() })
     }
 
     /// Someone came in. Queues the alert unless the last one was too recent;
@@ -175,7 +201,7 @@ impl Mail {
         // a last alert in the future means that the clock was wrong
         if (0..i64::from(s.config.gap) * 60_000).contains(&(visit - last)) { return Ok(false) }
         write_atomic(&last_file, visit.to_string().as_bytes())?;
-        self.write_reported(visit, &Reported { from: s.config.from.clone(), to: s.config.to.clone(), clip: false })?;
+        self.write_reported(visit, &Reported { from: s.config.from.clone(), to: s.config.to.clone(), clip: !s.config.clip })?;
         self.queue(&s.config, visit, visit, Kind::Arrival)?;
         Ok(true)
     }
@@ -187,9 +213,19 @@ impl Mail {
         let Some(mut r) = fs::read(self.dir(visit).join(REPORTED)).ok().and_then(|b| serde_json::from_slice::<Reported>(&b).ok()) else { return Ok(()) };
         let c = &s.config;
         if r.clip || !c.enabled || !c.clip || (&r.from, &r.to) != (&c.from, &c.to) { return Ok(()) }
-        self.queue(c, visit, visit, Kind::Clip)?;
+        // done again after an interruption in between, this gives the same file
+        let job = self.queue(c, visit, visit, Kind::Clip)?;
         r.clip = true;
-        self.write_reported(visit, &r)
+        // without the note, a later start would queue it again
+        self.write_reported(visit, &r).inspect_err(|_| { let _ = self.done(&job); })
+    }
+
+    /// Queues clips that were ready, or repaired, but not queued before the
+    /// last stop.
+    pub fn resume(&self, visits: &[Visit], now: i64) {
+        for v in visits.iter().filter(|v| v.end.is_some() && !v.saving && v.clip_seconds.is_some() && now - v.id <= GIVE_UP_MS) {
+            if let Err(e) = self.clip_ready(v.id) { eprintln!("can't queue the clip of visit {}: {e}", v.id) }
+        }
     }
 
     pub fn wants_more(&self) -> bool {
@@ -201,9 +237,11 @@ impl Mail {
     pub fn more(&self, visit: i64, at: i64, people: usize, jpeg: &[u8]) -> Result<()> {
         let s = self.state.lock().unwrap();
         if !(s.config.enabled && s.config.more) { return Ok(()) }
+        // the clock may have been set back to a time that another email has
+        let at = (at..).find(|at| !self.outbox_file(*at, Kind::More(people)).exists()).unwrap_or(at);
         // kept with the visit, so that it is deleted with it
         write_atomic(&self.dir(visit).join(more_picture(at)), jpeg)?;
-        self.queue(&s.config, visit, at, Kind::More(people))
+        self.queue(&s.config, visit, at, Kind::More(people)).map(drop)
     }
 
     fn dir(&self, visit: i64) -> PathBuf { self.data.join("visits").join(visit.to_string()) }
@@ -211,17 +249,19 @@ impl Mail {
     fn write_reported(&self, visit: i64, r: &Reported) -> Result<()> { write_atomic(&self.dir(visit).join(REPORTED), &serde_json::to_vec(r)?) }
 
     /// Call with the state locked, so that the job matches the settings.
-    fn queue(&self, c: &Config, visit: i64, at: i64, kind: Kind) -> Result<()> {
+    fn queue(&self, c: &Config, visit: i64, at: i64, kind: Kind) -> Result<Job> {
         let job = Job { visit, at, kind, from: c.from.clone(), to: c.to.clone() };
         write_atomic(&self.job_file(&job), &serde_json::to_vec(&job)?)?;
         self.changed.notify_all();
-        Ok(())
+        Ok(job)
     }
 
-    fn job_file(&self, j: &Job) -> PathBuf {
+    fn job_file(&self, j: &Job) -> PathBuf { self.outbox_file(j.at, j.kind) }
+
+    fn outbox_file(&self, at: i64, kind: Kind) -> PathBuf {
         // a and b sort the arrival before the clip
-        let kind = match j.kind { Kind::Arrival => 'a', Kind::Clip => 'b', Kind::More(_) => 'c' };
-        self.data.join("outbox").join(format!("{}-{kind}.json", j.at))
+        let kind = match kind { Kind::Arrival => 'a', Kind::Clip => 'b', Kind::More(_) => 'c' };
+        self.data.join("outbox").join(format!("{at}-{kind}.json"))
     }
 
     /// Whether the job may be sent: it still goes to the same people, they
@@ -231,13 +271,27 @@ impl Mail {
         c.enabled && wanted && (&j.from, &j.to) == (&c.from, &c.to) && self.dir(j.visit).join("visit.json").exists()
     }
 
-    fn jobs(&self) -> Vec<Job> {
-        let mut files: Vec<_> = fs::read_dir(self.data.join("outbox")).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        files.sort();
-        files.iter().filter_map(|f| serde_json::from_slice(&fs::read(f).ok()?).ok()).collect()
+    /// Only counts files whose name fits what is in them.
+    fn outbox(&self) -> Result<Outbox> {
+        let mut paths = fs::read_dir(self.data.join("outbox"))?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        let mut o = Outbox::default();
+        for path in paths {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let ours = name.split_once('-').is_some_and(|(at, _)| at.parse::<i64>().is_ok());
+            if !ours || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) { continue }
+            if name.ends_with(".tmp") { o.unfinished.push(path); continue }
+            match fs::read(&path) {
+                Ok(b) => match serde_json::from_slice::<Job>(&b) {
+                    Ok(j) if self.job_file(&j) == path => o.jobs.push(j),
+                    _ => o.unverified.push(path),
+                },
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => o.unreadable = Some(format!("{}: {e}", path.display())),
+            }
+        }
+        Ok(o)
     }
-
-    fn waiting(&self, c: &Config) -> Vec<Job> { self.jobs().into_iter().filter(|j| self.valid(c, j)).collect() }
 
     /// Forgets a job that was sent or won't be.
     fn done(&self, j: &Job) -> Result<()> {
@@ -246,32 +300,46 @@ impl Mail {
     }
 
     /// Cancels jobs that may no longer be sent, for good: turning alerts on
-    /// again doesn't bring them back. Call with the state locked.
-    fn cancel(&self, c: &Config) -> Result<()> {
-        for j in self.jobs().iter().filter(|j| !self.valid(c, j)) { self.done(j)? }
+    /// again doesn't bring them back. Call with the state locked. Returns the
+    /// others; a job that can't be removed doesn't hold them up.
+    fn cancel(&self, c: &Config) -> Result<Outbox> {
+        let mut o = self.outbox()?;
+        let mut failed = None;
+        o.jobs.retain(|j| {
+            let valid = self.valid(c, j);
+            if !valid && let Err(e) = self.done(j) { failed = Some(e) }
+            valid
+        });
+        failed.map_or(Ok(o), Err)
+    }
+
+    /// The same for clips that aren't ready yet.
+    fn forget_clips(&self, c: &Config) -> Result<()> {
+        for visit in fs::read_dir(self.data.join("visits")).into_iter().flatten().flatten() {
+            let file = visit.path().join(REPORTED);
+            let Some(r) = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Reported>(&b).ok()) else { continue };
+            if !r.clip && !(c.enabled && c.clip && (&r.from, &r.to) == (&c.from, &c.to)) { remove(&file)? }
+        }
         Ok(())
     }
 
     /// Tidies up after an interruption or an update. Returns how many emails
     /// can't be sent because nobody knows whom they were meant for.
     fn tidy(&self, c: &Config) -> Result<usize> {
-        let mut unknown = 0;
-        for e in fs::read_dir(self.data.join("outbox"))? {
-            let path = e?.path();
-            if fs::read(&path).is_ok_and(|b| serde_json::from_slice::<Job>(&b).is_err()) {
-                if path.extension().is_none_or(|x| x != "tmp") { unknown += 1 }
-                remove(&path)?;
-            }
-        }
-        self.cancel(c)?;
+        let o = self.outbox()?;
+        for f in o.unfinished.iter().chain(&o.unverified) { remove(f)? }
+        // may hold a password
+        remove(&self.data.join("email.tmp"))?;
+        let left = self.cancel(c)?;
+        self.forget_clips(c)?;
         // pictures whose email was sent or never queued
-        let needed: Vec<_> = self.jobs().iter().map(|j| self.dir(j.visit).join(more_picture(j.at))).collect();
-        for visit in fs::read_dir(self.data.join("visits")).into_iter().flatten().flatten() {
+        let needed: Vec<_> = left.jobs.iter().map(|j| self.dir(j.visit).join(more_picture(j.at))).collect();
+        for visit in fs::read_dir(self.data.join("visits")).into_iter().flatten().flatten().filter(|_| left.unreadable.is_none()) {
             for f in fs::read_dir(visit.path()).into_iter().flatten().flatten() {
                 if f.file_name().to_string_lossy().starts_with("more-") && !needed.contains(&f.path()) { remove(&f.path())? }
             }
         }
-        Ok(unknown)
+        Ok(o.unverified.len())
     }
 
     /// Sends waiting emails for ever.
@@ -283,8 +351,8 @@ impl Mail {
                 Ok(false) => { failures = 0; Duration::from_secs(1) }
                 Err(e) => {
                     eprintln!("email: {e}");
-                    failures += 1;
-                    retry_after(failures)
+                    // others may come that aren't affected
+                    if e.is::<Stuck>() { Duration::from_secs(60) } else { failures += 1; retry_after(failures) }
                 }
             };
             // new settings are tried at once, new visits wait for the retry
@@ -301,13 +369,16 @@ impl Mail {
 
     /// Handles one waiting email. False if there is nothing to do yet.
     fn send_next(&self, now: i64) -> Result<bool> {
-        let (config, jobs) = {
+        let (config, outbox) = {
             let s = self.state.lock().unwrap();
-            self.cancel(&s.config)?;
-            (s.config.clone(), self.waiting(&s.config))
+            let outbox = self.cancel(&s.config).or_else(|e| {
+                eprintln!("email: can't cancel an email: {e}");
+                self.outbox().map(|mut o| { o.jobs.retain(|j| self.valid(&s.config, j)); o })
+            }).map_err(|e| Stuck(e.to_string()))?;
+            (s.config.clone(), outbox)
         };
-        let mut problem = None;
-        for job in jobs.iter().filter(|j| now - j.at >= SNAPSHOT_MS) {
+        let mut problem = outbox.unreadable;
+        for job in outbox.jobs.iter().filter(|j| now - j.at >= SNAPSHOT_MS) {
             if now - job.at > GIVE_UP_MS {
                 eprintln!("email: gave up on visit {} after two days", job.visit);
                 self.done(job)?;
@@ -317,18 +388,22 @@ impl Mail {
                 Ok(Some(m)) => m,
                 Ok(None) => { self.done(job)?; return Ok(true) }
                 // others needn't wait for this one
-                Err(e) => { problem = Some(e); continue }
+                Err(e) => { problem = Some(e.to_string()); continue }
             };
-            // the settings may have changed and the visit may be gone by now
-            let config = {
+            // The settings may change and the visit may be deleted until the
+            // very moment when Gmail gets the message.
+            let go = || {
                 let s = self.state.lock().unwrap();
-                if !self.valid(&s.config, job) || !self.job_file(job).exists() { return Ok(true) }
-                s.config.clone()
+                self.valid(&s.config, job) && self.job_file(job).exists()
             };
-            let result = (self.send)(&config, &message);
+            // a corrected password counts, other recipients don't
+            let config = self.state.lock().unwrap().config.clone();
+            let result = (self.send)(&config, &message, &go);
             let mut s = self.state.lock().unwrap();
             match result {
-                Ok(()) => s.status = Status { last_sent: Some(now_ms()), error: None },
+                // the next pass forgets it
+                Ok(false) => continue,
+                Ok(true) => s.status = Status { last_sent: Some(now_ms()), error: None },
                 Err(Failure::Refused(e)) => {
                     eprintln!("email: dropped the {:?} email for visit {}: {e}", job.kind, job.visit);
                     s.status.error = Some(e);
@@ -339,8 +414,9 @@ impl Mail {
             return Ok(true);
         }
         let Some(e) = problem else { return Ok(false) };
-        self.state.lock().unwrap().status.error = Some(format!("Can't read what belongs to an email: {e}"));
-        Err(e)
+        let e = Stuck(e);
+        self.state.lock().unwrap().status.error = Some(e.to_string());
+        Err(e.into())
     }
 }
 
@@ -417,17 +493,25 @@ fn compose(config: &Config, subject: &str, text: &str, attachment: Option<Single
     })
 }
 
-fn connect() -> std::result::Result<lettre::transport::smtp::SmtpTransportBuilder, lettre::transport::smtp::Error> {
-    // the default name would tell Google the board's host name
-    Ok(SmtpTransport::relay(HOST)?.hello_name(ClientId::Domain("localhost".into())).timeout(Some(Duration::from_secs(60))))
-}
+const TIMEOUT: Duration = Duration::from_secs(60);
+/// The default name would tell Google the board's host name.
+fn hello() -> ClientId { ClientId::Domain("localhost".into()) }
 
 /// Whether Gmail can be reached over TLS. Doesn't log in.
-pub fn check_connection() -> Result<bool> { Ok(connect()?.build().test_connection()?) }
+pub fn check_connection() -> Result<bool> { Ok(SmtpTransport::relay(HOST)?.hello_name(hello()).timeout(Some(TIMEOUT)).build().test_connection()?) }
 
-fn gmail(config: &Config, message: &Message) -> std::result::Result<(), Failure> {
-    let result = connect().and_then(|c| c.credentials(Credentials::new(config.from.clone(), config.password.clone())).build().send(message));
-    result.map(drop).map_err(|e| failure(e.status(), &e.to_string()))
+fn gmail(config: &Config, message: &Message, go: &dyn Fn() -> bool) -> std::result::Result<bool, Failure> {
+    let send = || {
+        let tls = TlsParameters::new(HOST.into())?;
+        let mut c = SmtpConnection::connect((HOST, SUBMISSIONS_PORT), Some(TIMEOUT), &hello(), Some(&tls), None)?;
+        c.auth(&[Mechanism::Plain, Mechanism::Login], &Credentials::new(config.from.clone(), config.password.clone()))?;
+        // connecting can take a while
+        let go = go();
+        if go { c.send(message.envelope(), &message.formatted())?; }
+        let _ = c.quit();
+        Ok(go)
+    };
+    send().map_err(|e: lettre::transport::smtp::Error| failure(e.status(), &e.to_string()))
 }
 
 fn failure(code: Option<Code>, text: &str) -> Failure {
@@ -453,9 +537,10 @@ mod tests {
         let _ = fs::remove_dir_all(&data);
         let (sent, errors) = (Sent::default(), Mutex::new(errors));
         let log = sent.clone();
-        let m = Mail::with_sender(&data, Box::new(move |_, m| match errors.lock().unwrap().pop() {
+        let m = Mail::with_sender(&data, Box::new(move |_, m, go| match errors.lock().unwrap().pop() {
             Some(e) => Err(e),
-            None => { log.lock().unwrap().push(String::from_utf8(m.formatted()).unwrap()); Ok(()) }
+            None if !go() => Ok(false),
+            None => { log.lock().unwrap().push(String::from_utf8(m.formatted()).unwrap()); Ok(true) }
         })).unwrap();
         (m, sent, data)
     }
@@ -468,7 +553,10 @@ mod tests {
         fs::write(dir.join("snapshot.jpg"), b"jpeg").unwrap();
         fs::write(dir.join("visit.json"), b"{}").unwrap();
     }
-    fn kinds(m: &Mail) -> Vec<Kind> { m.waiting(&m.state.lock().unwrap().config).iter().map(|j| j.kind).collect() }
+    fn kinds(m: &Mail) -> Vec<Kind> {
+        let c = m.state.lock().unwrap().config.clone();
+        m.outbox().unwrap().jobs.iter().filter(|j| m.valid(&c, j)).map(|j| j.kind).collect()
+    }
     const T: i64 = 1_797_941_956_209; // 2026-12-22 04:19 in Los Angeles
 
     #[test]
@@ -556,6 +644,12 @@ mod tests {
         m.clip_ready(T).unwrap();
         m.more(T, T + 60_000, 2, b"second").unwrap();
         assert_eq!(kinds(m), [Kind::Arrival, Kind::Clip, Kind::More(2)]);
+    }
+    /// Writes a clip of a tenth of a second.
+    fn clip(path: &Path) {
+        let mut w = mp4::Mp4Writer::new(path, 1280, 720);
+        w.write_chunk(&[mp4::Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 9000 }], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap();
+        w.finish().unwrap();
     }
     fn files(m: &Mail) -> usize { fs::read_dir(m.data.join("outbox")).unwrap().count() }
 
@@ -659,6 +753,103 @@ mod tests {
         assert!(m.send_next(T + PICTURE_WAIT_MS + 1).unwrap() && kinds(&m).is_empty());
         let sent = sent.lock().unwrap();
         assert!(sent.len() == 2 && sent[0].contains(".jpg") && sent[1].contains("Someone is in the room") && !sent[1].contains(".jpg"));
+    }
+
+    #[test]
+    fn cancelling_wins_until_the_message_is_handed_over() {
+        let delete = |m: &Mail| fs::remove_file(m.dir(T).join("visit.json")).unwrap();
+        let elsewhere = |m: &Mail| m.save(Config { to: vec!["bob@example.com".into()], ..config() }).unwrap();
+        let off_and_on = |m: &Mail| { m.save(Config { enabled: false, ..config() }).unwrap(); m.save(config()).unwrap() };
+        let cancels: [&(dyn Fn(&Mail) + Sync); 3] = [&delete, &elsewhere, &off_and_on];
+        for cancel in cancels {
+            for before in [true, false] {
+                for skip in 0..3 {
+                    // stops where the real sender is connected and logged in
+                    let (at_check, wait) = std::sync::mpsc::channel();
+                    let (resume, resumed) = std::sync::mpsc::channel();
+                    let (at_check, resumed, sent) = (Mutex::new(at_check), Mutex::new(resumed), Arc::new(Mutex::new(0)));
+                    let (_, _, data) = mail("mail-test-11", vec![]);
+                    let count = sent.clone();
+                    let pause = move || { at_check.lock().unwrap().send(()).unwrap(); resumed.lock().unwrap().recv().unwrap() };
+                    let m = Mail::with_sender(&data, Box::new(move |_, _, go| {
+                        if before { pause(); if !go() { return Ok(false) } } else { assert!(go()); pause() }
+                        *count.lock().unwrap() += 1;
+                        // this one was on its way, but isn't tried again
+                        Err(Failure::Later("offline".into()))
+                    })).unwrap();
+                    m.save(config()).unwrap();
+                    three(&m, &data);
+                    clip(&m.dir(T).join("clip.mp4"));
+                    for j in m.outbox().unwrap().jobs.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, j)| j) { m.done(j).unwrap() }
+                    std::thread::scope(|t| {
+                        let worker = t.spawn(|| m.send_next(T + 70_000).is_ok());
+                        wait.recv().unwrap();
+                        cancel(&m);
+                        resume.send(()).unwrap();
+                        assert_eq!(worker.join().unwrap(), before);
+                    });
+                    assert!(!m.send_next(T + 70_000).unwrap() && files(&m) == 0);
+                    let m = Mail::with_sender(&data, m.send).unwrap();
+                    assert!(!m.send_next(T + 70_000).unwrap());
+                    assert_eq!(*sent.lock().unwrap(), usize::from(!before));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_sends_what_was_really_queued() {
+        let (m, sent, data) = mail("mail-test-12", vec![]);
+        m.save(Config { gap: 0, ..config() }).unwrap();
+        for id in [T, T + 1000] { visit(&data, id); m.arrived(id).unwrap() ; }
+        let out = |name: String| data.join("outbox").join(name);
+        // interrupted between writing and renaming, with a complete content
+        fs::rename(out(format!("{T}-a.json")), out(format!("{T}-a.tmp"))).unwrap();
+        // the content of one email under the name of another
+        fs::copy(out(format!("{}-a.json", T + 1000)), out(format!("{}-b.json", T + 1000))).unwrap();
+        fs::write(out("notes.txt".into()), "mine").unwrap();
+        fs::create_dir(out(format!("{}-a.json", T + 5))).unwrap();
+        // while running
+        assert!(m.send_next(T + 9000).unwrap());
+        assert!(!m.send_next(T + 9000).unwrap(), "waits instead of trying for ever");
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        // after a restart
+        let m = Mail::with_sender(&data, m.send).unwrap();
+        assert!(m.view()["status"]["error"].as_str().unwrap().starts_with("1 waiting"));
+        assert!(!m.send_next(T + 9000).unwrap() && sent.lock().unwrap().len() == 1);
+        assert!(files(&m) == 2 && out("notes.txt".into()).exists());
+
+        // one that can't be read doesn't hold up others, nor lose its picture
+        for id in [T + 2000, T + 3000] { visit(&data, id); m.arrived(id).unwrap(); }
+        m.more(T + 2000, T + 2500, 2, b"second").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let locked = |mode| fs::set_permissions(out(format!("{}-c.json", T + 2500)), fs::Permissions::from_mode(mode)).unwrap();
+        locked(0);
+        for _ in 0..2 { assert!(m.send_next(T + 9000).unwrap()) }
+        assert!(m.send_next(T + 9000).unwrap_err().is::<Stuck>());
+        let m = Mail::with_sender(&data, m.send).unwrap();
+        locked(0o600);
+        assert!(m.send_next(T + 9000).unwrap() && sent.lock().unwrap().last().unwrap().contains("Another person came in") && kinds(&m).is_empty());
+        assert!(sent.lock().unwrap().last().unwrap().contains(".jpg"));
+    }
+
+    #[test]
+    fn clips_not_wanted_at_some_point_stay_so() {
+        let (m, _, data) = mail("mail-test-13", vec![]);
+        for change in [Config { enabled: false, ..config() }, Config { clip: false, ..config() }, Config { to: vec!["bob@example.com".into()], ..config() }] {
+            m.save(Config { gap: 0, ..config() }).unwrap();
+            visit(&data, T);
+            m.arrived(T).unwrap();
+            m.save(change).unwrap();
+            m.save(Config { gap: 0, ..config() }).unwrap();
+            m.clip_ready(T).unwrap();
+            assert!(!kinds(&m).contains(&Kind::Clip));
+        }
+        m.save(Config { gap: 0, clip: false, ..config() }).unwrap();
+        m.arrived(T).unwrap();
+        m.save(Config { gap: 0, ..config() }).unwrap();
+        m.clip_ready(T).unwrap();
+        assert!(!kinds(&m).contains(&Kind::Clip));
     }
 
     #[test]
