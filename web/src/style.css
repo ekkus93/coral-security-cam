@@ -127,6 +127,7 @@ main { grid-area: main; min-width: 0; padding: 1.5rem 1.5rem 3rem .5rem; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: .75rem 1.5rem; min-height: 4.5rem; padding: .75rem 1.25rem; }
 .text { display: grid; gap: .125rem; }
 .control { display: inline-flex; align-items: center; flex: none; gap: .625rem; }
+.row:has(select) { flex-wrap: wrap; } .control select { max-width: min(17rem, 100%); }
 .unit { min-width: 4rem; color: var(--on-surface-variant); }
 .tall { display: grid; justify-content: stretch; padding-block: 1.125rem; }
 .split { display: flex; justify-content: space-between; } .shown { font-weight: 600; font-variant-numeric: tabular-nums; }

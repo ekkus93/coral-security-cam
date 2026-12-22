@@ -99,7 +99,6 @@ export function SettingsPage({ section, open }: { section: string; open: (sectio
     <form className="settings" onSubmit={async e => {
       e.preventDefault()
       const mine = Object.fromEntries(FIELDS[id].map(f => [f, s[f]])) as Partial<Settings>
-      if (mine.schedule) mine.schedule = { ...mine.schedule, timezone }
       try {
         const now = await api<Settings>('PUT', 'settings', { ...saved, ...mine })
         setSaved(now)
@@ -136,7 +135,9 @@ export function SettingsPage({ section, open }: { section: string; open: (sectio
           <Row label="Record visits" help="When off, the live view and room status still work.">
             <Switch checked={s.armed} change={armed => set({ armed })} />
           </Row>
-          {s.armed && <ScheduleSettings schedule={s.schedule} change={schedule => set({ schedule })} />}
+          {s.armed && <ScheduleSettings schedule={s.schedule} change={schedule => set({ schedule })}
+            // only while the hours were never set up
+            suggest={!saved.schedule.enabled && saved.schedule.timezone === 'UTC' && timezone !== s.schedule.timezone ? timezone : undefined} />}
           {number('empty_after', 'A visit ends after nobody is seen for', 'seconds', 5, 3600)}
           {number('max_clip', 'Longest clip per visit', 'seconds', 10, 3600, 'A clip takes about 15 MB per minute.')}
         </>)}
