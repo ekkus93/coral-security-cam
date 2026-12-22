@@ -1,6 +1,13 @@
 export type Person = { score: number; bbox: [number, number, number, number]; ignored: boolean }
+export type Pause = 'setup' | 'off' | 'schedule' | 'nobody' | 'clip_limit' | 'daily_limit' | 'storage'
 export type Status = {
-  occupied: boolean; since: number; people: Person[]; recording: boolean; armed: boolean; starts: number | null; paused: boolean
+  occupied: boolean; since: number; people: Person[]
+  /** The running visit, which can go on without video. */
+  visit: number | null
+  /** Video is being saved right now; if not, `pause` says why. */
+  recording: boolean; pause: Pause | null; starts: number | null
+  /** Changes whenever the list of visits does. */
+  visits: number
   temperature: number; free_mb: number | null
 }
 export type Visit = { id: number; end: number | null; people: number; clip_seconds: number | null; saving: boolean }

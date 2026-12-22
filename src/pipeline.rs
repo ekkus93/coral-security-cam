@@ -51,17 +51,47 @@ const BETTER: f32 = 0.03;
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Person { pub score: f32, pub bbox: [f32; 4], pub ignored: bool }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pause {
+    /// The guided setup is going on.
+    Setup,
+    /// Switched off.
+    Off,
+    /// Outside the recording hours.
+    Schedule,
+    /// The visit goes on, but nobody has been seen for a few seconds.
+    Nobody,
+    /// The clip has its full length.
+    ClipLimit,
+    DailyLimit,
+    /// Too little free space, or it can't be found out or written to.
+    Storage,
+}
+
+/// What the recorder and the clip writer are doing.
+#[derive(Default)]
+pub struct Capture {
+    /// The visit whose clip can't go on, and why.
+    stopped: Option<(i64, Pause)>,
+    /// The visit being recorded, and why it isn't right now.
+    now: Option<(i64, Option<Pause>)>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Status {
     pub occupied: bool,
     /// When `occupied` last changed (ms since 1970); 0 until the first change.
     pub since: i64,
     pub people: Vec<Person>,
+    /// The running visit. It can go on without video.
+    pub visit: Option<i64>,
+    /// Video is being saved right now.
     pub recording: bool,
-    /// Visits are recorded now: switched on and within the schedule.
-    pub armed: bool,
-    /// Not recording because of the guided setup.
-    pub paused: bool,
+    /// Why no video is saved, or would be if someone came.
+    pub pause: Option<Pause>,
+    /// Changes whenever the list of visits does.
+    pub visits: u64,
     /// Outside the schedule: when recording starts again.
     pub starts: Option<i64>,
     pub temperature: f64,
@@ -80,6 +110,7 @@ pub struct App {
     pub status: watch::Sender<Status>,
     /// Newest live JPEG; only produced while someone is watching.
     pub live: watch::Sender<Arc<Vec<u8>>>,
+    pub capture: Mutex<Capture>,
     /// Set to end the pipeline: closes the camera and finishes the clip.
     pub stop: AtomicBool,
 }
@@ -102,7 +133,6 @@ pub fn run(app: Arc<App>, tflite: String, model: String, device: String) -> Resu
     let (failed_tx, failed) = mpsc::channel::<String>();
     let last_seen = Arc::new(AtomicI64::new(0));
     let waiting = Arc::new(AtomicUsize::new(0));
-    let stopped = Arc::new(AtomicI64::new(0));
     let mut threads = vec![];
     let stopping = app.clone();
     let mut start = |name: &'static str, work: Box<dyn FnOnce() -> Result<()> + Send>| {
@@ -133,9 +163,9 @@ pub fn run(app: Arc<App>, tflite: String, model: String, device: String) -> Resu
         let (rx, waiting) = (chunk_rx.clone(), waiting.clone());
         start(name, Box::new(move || encode(&rx, &waiting)))?;
     }
-    { let (app, stopped) = (app.clone(), stopped.clone()); start("clip writer", Box::new(move || write_clips(&app, &write_rx, &stopped)))?; }
+    { let app = app.clone(); start("clip writer", Box::new(move || write_clips(&app, &write_rx)))?; }
     { let (app, seen, waiting) = (app.clone(), last_seen.clone(), waiting.clone());
-      start("recorder", Box::new(move || record(&app, &record_rx, &chunk_tx, &write_tx, &seen, &waiting, &stopped)))?; }
+      start("recorder", Box::new(move || record(&app, &record_rx, &chunk_tx, &write_tx, &seen, &waiting)))?; }
     { let app = app.clone(); start("live view", Box::new(move || live(&app, &live_rx)))?; }
     { let (app, tx) = (app.clone(), record_tx.clone());
       start("detection", Box::new(move || detect(&app, &detect_rx, &tx, &last_seen, &tflite, &model)))?; }
@@ -238,7 +268,8 @@ struct Watcher<'a> {
     /// For the live status, which goes on during pauses.
     presence: Presence,
     evidence: Evidence,
-    slow_values: (Instant, f64, Option<u64>),
+    /// Temperature, free space, and whether the daily limit is reached.
+    slow_values: (Instant, f64, Option<u64>, bool),
     last_save: Instant,
     last_problem: Option<Instant>,
 }
@@ -248,7 +279,7 @@ impl<'a> Watcher<'a> {
         Ok(Self {
             app, record, last_seen, enc: JpegEncoder::new(85, Chroma::Half)?,
             presence: Presence::default(), evidence: Evidence::default(),
-            slow_values: (Instant::now() - Duration::from_secs(60), 0.0, None), last_save: Instant::now(), last_problem: None,
+            slow_values: (Instant::now() - Duration::from_secs(60), 0.0, None, false), last_save: Instant::now(), last_problem: None,
         })
     }
 
@@ -285,15 +316,25 @@ impl<'a> Watcher<'a> {
         }
 
         if self.slow_values.0.elapsed() > Duration::from_secs(5) {
-            self.slow_values = (Instant::now(), temperature(), app.store.free_mb());
+            self.slow_values = (Instant::now(), temperature(), app.store.free_mb(), !worth_a_clip(settings.daily_mb, app.store.usage.recent(now)));
         }
+        let visit = self.evidence.running.as_ref().map(|r| r.visit.id);
+        // the recorder may still be busy with the last visit
+        let capture = app.capture.lock().unwrap().now.filter(|c| Some(c.0) == visit);
+        let pause = if paused { Some(Pause::Setup) }
+            else if !settings.armed { Some(Pause::Off) }
+            else if !planned { Some(Pause::Schedule) }
+            else if visit.is_some() { capture.and_then(|c| c.1) }
+            else if self.slow_values.2.is_none() { Some(Pause::Storage) }
+            else { self.slow_values.3.then_some(Pause::DailyLimit) };
         app.status.send_modify(|s| {
             if s.occupied != self.presence.occupied || s.since == 0 { s.since = now }
             s.occupied = self.presence.occupied;
             s.people = people;
-            s.recording = self.evidence.running.is_some();
-            s.armed = planned && !paused;
-            s.paused = paused;
+            s.visit = visit;
+            s.recording = capture.is_some() && pause.is_none();
+            s.pause = pause;
+            s.visits = app.store.changes();
             s.starts = if settings.armed && !planned { settings.schedule.next_start(now) } else { None };
             (s.temperature, s.free_mb) = (self.slow_values.1, self.slow_values.2);
         });
@@ -427,13 +468,14 @@ impl Chunks<'_> {
     }
 }
 
-/// Keeps the last seconds in memory and turns visits into chunks. `stopped`:
-/// the visit whose clip can't go on.
-fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJob>, writer: &mpsc::Sender<Write>, last_seen: &AtomicI64, waiting: &AtomicUsize, stopped: &AtomicI64) -> Result<()> {
+/// Keeps the last seconds in memory and turns visits into chunks.
+fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJob>, writer: &mpsc::Sender<Write>, last_seen: &AtomicI64, waiting: &AtomicUsize) -> Result<()> {
     let mut before: VecDeque<Arc<Frame>> = VecDeque::new();
     let mut chunk: Vec<Arc<Frame>> = vec![];
     // the visit being recorded
     let mut visit = None;
+    // which limit it is if the budget is used up
+    let mut limit = Pause::ClipLimit;
     let mut period = 0;
     let mut chunks = Chunks { encoders, writer, waiting, budget: Budget::default(), dropped: 0 };
     for msg in rx {
@@ -446,10 +488,17 @@ fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJ
                     visit = None;
                     period = f.period;
                 }
+                let now = {
+                    let mut c = app.capture.lock().unwrap();
+                    c.now = visit.map(|v| (v, match c.stopped {
+                        Some((id, why)) if id == v => Some(why),
+                        _ if chunks.budget.is_empty() => Some(limit),
+                        _ => (now_ms() - last_seen.load(Relaxed) >= PAUSE_AFTER_MS).then_some(Pause::Nobody),
+                    }));
+                    c.now
+                };
                 if !allowed(period) { continue }
-                let active = visit.is_some_and(|v| v != stopped.load(Relaxed)) && !chunks.budget.is_empty()
-                    && now_ms() - last_seen.load(Relaxed) < PAUSE_AFTER_MS;
-                if active {
+                if matches!(now, Some((_, None))) {
                     // after a pause this first adds the seconds before the person came back
                     chunk.extend(before.drain(..));
                     chunk.push(f.clone());
@@ -469,7 +518,9 @@ fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJ
                 // recording may have paused since this visit started
                 visit = (from == period).then_some(id);
                 let (max_clip, daily_mb) = { let s = app.settings.read().unwrap(); (s.max_clip, s.daily_mb) };
-                chunks.budget = if worth_a_clip(daily_mb, app.store.usage.recent(now_ms())) { Budget::new(max_clip) } else {
+                let worth = worth_a_clip(daily_mb, app.store.usage.recent(now_ms()));
+                limit = if worth { Pause::ClipLimit } else { Pause::DailyLimit };
+                chunks.budget = if worth { Budget::new(max_clip) } else {
                     eprintln!("visit {id}: no clip, the daily limit is reached");
                     Budget::default()
                 };
@@ -540,19 +591,23 @@ fn encode(jobs: &Mutex<mpsc::Receiver<ChunkJob>>, waiting: &AtomicUsize) -> Resu
 
 struct Clip { id: i64, writer: Mp4Writer, stopped: bool, mailed: bool }
 
+/// Why a clip can't go on.
+type Stopped = (Pause, crate::Error);
+
 /// Writes a chunk if the daily limit and the free space allow it.
-fn write_chunk(app: &App, w: &mut Mp4Writer, samples: &[Sample], sets: &(Vec<u8>, Vec<u8>)) -> Result<()> {
-    let part = w.prepare(samples, sets)?;
+fn write_chunk(app: &App, w: &mut Mp4Writer, samples: &[Sample], sets: &(Vec<u8>, Vec<u8>)) -> std::result::Result<(), Stopped> {
+    let storage = |e| (Pause::Storage, e);
+    let part = w.prepare(samples, sets).map_err(storage)?;
     let now = now_ms();
     let limit = u64::from(app.settings.read().unwrap().daily_mb) << 20;
-    if app.store.usage.recent(now) + part.size() > limit { return Err("the daily limit is reached".into()) }
-    if !app.store.room_for(part.size() + SPARE) { return Err("there isn't enough free space".into()) }
-    app.store.usage.add(now, part.size())?;
-    w.append(part)
+    if app.store.usage.recent(now) + part.size() > limit { return Err((Pause::DailyLimit, "the daily limit is reached".into())) }
+    if !app.store.room_for(part.size() + SPARE) { return Err(storage("there isn't enough free space".into())) }
+    app.store.usage.add(now, part.size()).map_err(storage)?;
+    w.append(part).map_err(storage)
 }
 
 /// A clip that can't go on keeps what it has; the next visit tries again.
-fn write_clips(app: &App, rx: &mpsc::Receiver<Write>, stopped: &AtomicI64) -> Result<()> {
+fn write_clips(app: &App, rx: &mpsc::Receiver<Write>) -> Result<()> {
     let mut clip: Option<Clip> = None;
     let ready = |id| if let Err(e) = app.mail.clip_ready(id) { eprintln!("can't queue the clip of visit {id}: {e}") };
     for msg in rx {
@@ -564,10 +619,10 @@ fn write_clips(app: &App, rx: &mpsc::Receiver<Write>, stopped: &AtomicI64) -> Re
             Write::Chunk(encoded) => {
                 let (samples, sets) = encoded.recv()??;
                 let Some(c) = clip.as_mut().filter(|c| !c.stopped) else { continue };
-                if let Err(e) = write_chunk(app, &mut c.writer, &samples, &sets) {
+                if let Err((why, e)) = write_chunk(app, &mut c.writer, &samples, &sets) {
                     eprintln!("the clip of visit {} ends early: {e}", c.id);
                     c.stopped = true;
-                    stopped.store(c.id, Relaxed);
+                    app.capture.lock().unwrap().stopped = Some((c.id, why));
                 }
                 if !c.mailed && c.writer.seconds() >= CLIP_SECONDS { c.mailed = true; ready(c.id) }
             }
@@ -621,7 +676,7 @@ mod tests {
         let settings = Settings::default();
         App {
             gate: Gate::new(&settings), settings: settings.into(), store: Store::open(&data.join("visits")).unwrap(), mail: Mail::open(&data).unwrap(),
-            setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, stop: Default::default(),
+            setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, capture: Default::default(), stop: Default::default(),
         }
     }
     fn small(mark: u8, period: Period) -> Record { Record::Frame(Arc::new(Frame { data: vec![mark], at: Instant::now(), period })) }
@@ -632,7 +687,7 @@ mod tests {
         let (write_tx, writes) = mpsc::channel();
         for m in messages { tx.send(m).unwrap() }
         drop(tx);
-        record(app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(now_ms()), &AtomicUsize::new(0), &AtomicI64::new(0)).unwrap();
+        record(app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(now_ms()), &AtomicUsize::new(0)).unwrap();
         drop((chunk_tx, write_tx));
         (chunks.iter().map(|c| c.frames.iter().map(|f| f.data[0]).collect()).collect(), writes.iter().filter(|w| matches!(w, Write::Open(_))).count())
     }
@@ -712,11 +767,11 @@ mod tests {
         let t = t + 60_000;
         for i in 0..5 { w.see(&day, &person(), t + i * 200).unwrap() }
         assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 1)) if id == t + 400));
-        assert!(app.status.borrow().recording);
+        assert_eq!((app.status.borrow().visit, app.status.borrow().pause), (Some(t + 400), None));
         set(false, t + 1000);
         // a late picture must not continue the visit
         w.see(&day, &person(), t + 1000).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Record::Stop)) && !app.status.borrow().recording);
+        assert!(matches!(rx.try_recv(), Ok(Record::Stop)) && app.status.borrow().visit.is_none() && app.status.borrow().pause == Some(Pause::Off));
         set(true, t + 2000);
         let later = grey(120, 3);
         w.see(&later, &person(), t + 2000).unwrap();
@@ -729,7 +784,7 @@ mod tests {
         app.gate.set_setup(true, t);
         *app.setup.lock().unwrap() = Setup::walk(t);
         w.see(&later, &person(), t).unwrap();
-        assert!(app.status.borrow().paused && matches!(rx.try_recv(), Ok(Record::Stop)));
+        assert!(app.status.borrow().pause == Some(Pause::Setup) && matches!(rx.try_recv(), Ok(Record::Stop)));
 
         let visits = app.store.list();
         assert_eq!(visits.len(), 2);
@@ -793,7 +848,7 @@ mod tests {
         let waiting = AtomicUsize::new(0);
         thread::scope(|s| {
             let (seen, waiting) = (&seen, &waiting);
-            s.spawn(move || record(app, &rx, &chunk_tx, &write_tx, seen, waiting, &AtomicI64::new(0)).unwrap());
+            s.spawn(move || record(app, &rx, &chunk_tx, &write_tx, seen, waiting).unwrap());
             // in place of the encoders
             let encoded = s.spawn(move || chunks.iter().map(|c| {
                 waiting.fetch_sub(1, Relaxed);
@@ -853,14 +908,13 @@ mod tests {
             tx.send(Ok((vec![Sample { data: vec![7; 400_000], key: true, duration: 90_000 }], sets.clone()))).unwrap();
             Write::Chunk(rx)
         };
-        let stopped = AtomicI64::new(0);
         // the free space before each chunk; returns the clip's length
         let clip = |id: i64, space: &[u64]| {
             app.store.add(Visit { id, end: None, people: 1, clip_seconds: None, saving: true }).unwrap();
             let (tx, rx) = mpsc::channel();
             thread::scope(|s| {
-                let (app, stopped) = (&app, &stopped);
-                s.spawn(move || write_clips(app, &rx, stopped).unwrap());
+                let app = &app;
+                s.spawn(move || write_clips(app, &rx).unwrap());
                 tx.send(Write::Open(id)).unwrap();
                 for n in space { free.store(*n, Relaxed); tx.send(chunk()).unwrap(); thread::sleep(Duration::from_millis(30)) }
                 tx.send(Write::Close).unwrap();
@@ -876,7 +930,8 @@ mod tests {
         };
         let (much, full) = (1 << 40, 300 << 20);
         assert_eq!(clip(1, &[much, much, UNKNOWN, much]), Some(2.0));
-        assert_eq!(stopped.load(Relaxed), 1);
+        let stopped = || app.capture.lock().unwrap().stopped;
+        assert_eq!(stopped(), Some((1, Pause::Storage)));
         assert_eq!(app.store.list().len(), 1);
         assert_eq!(clip(2, &[much, full, much]), Some(1.0));
         assert_eq!(app.store.list().len(), 1, "the older visit made room");
@@ -886,8 +941,71 @@ mod tests {
         for (daily, seconds) in [(0, None), (1, None), (3, Some(1.0))] {
             app.settings.write().unwrap().daily_mb = daily;
             assert_eq!(clip(10 + i64::from(daily), &[much; 3]), seconds);
+            assert_eq!(stopped(), Some((10 + i64::from(daily), Pause::DailyLimit)));
         }
         assert!(app.store.usage.recent(now_ms()) <= 3 << 20);
+    }
+
+    #[test]
+    fn tells_why_nothing_is_recorded() {
+        let app = app("reason-test");
+        // what the recorder says after `n` frames of visit 7
+        let recorder = |daily_mb, n, seen, stopped| {
+            (app.settings.write().unwrap().daily_mb, app.settings.write().unwrap().max_clip) = (daily_mb, 10);
+            *app.capture.lock().unwrap() = Capture { stopped, now: None };
+            let (tx, rx) = mpsc::channel();
+            let (chunk_tx, chunks) = mpsc::channel();
+            let (write_tx, _writes) = mpsc::channel();
+            let start = Instant::now();
+            let frame = |i: u64, period| Record::Frame(Arc::new(Frame { data: vec![], at: start + Duration::from_millis(i * 66), period }));
+            tx.send(frame(0, 1)).unwrap();
+            tx.send(Record::Start(7, 1)).unwrap();
+            for i in 1..=n { tx.send(frame(i, 1)).unwrap() }
+            drop(tx);
+            record(&app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(seen), &AtomicUsize::new(0)).unwrap();
+            drop(chunks);
+            app.capture.lock().unwrap().now
+        };
+        let now = now_ms();
+        assert_eq!(recorder(500, 20, now, Some((6, Pause::Storage))), Some((7, None)), "only the last visit had a problem");
+        assert_eq!(recorder(500, 20, now - 60_000, None), Some((7, Some(Pause::Nobody))));
+        assert_eq!(recorder(500, 200, now, None), Some((7, Some(Pause::ClipLimit))));
+        assert_eq!(recorder(0, 20, now, None), Some((7, Some(Pause::DailyLimit))));
+        assert_eq!(recorder(500, 20, now, Some((7, Pause::Storage))), Some((7, Some(Pause::Storage))));
+
+        // what the website gets when nobody is there
+        let (tx, _rx) = mpsc::channel();
+        let seen = AtomicI64::new(0);
+        let picture = Arc::new(Frame { data: vec![128; WIDTH * HEIGHT * 2], at: Instant::now(), period: 1 });
+        let status = |app: &App| {
+            app.gate.set_settings(&app.settings.read().unwrap(), now_ms());
+            Watcher::new(app, &tx, &seen).unwrap().see(&picture, &[], now_ms()).unwrap();
+            let s = app.status.borrow().clone();
+            assert!(!s.recording && s.visit.is_none());
+            (s.pause, s.starts.is_some())
+        };
+        let set = |change: fn(&mut Settings)| { let mut s = Settings::default(); change(&mut s); *app.settings.write().unwrap() = s };
+        set(|_| ());
+        assert_eq!(status(&app), (None, false));
+        set(|s| s.daily_mb = 0);
+        assert_eq!(status(&app), (Some(Pause::DailyLimit), false));
+        set(|s| s.armed = false);
+        assert_eq!(status(&app), (Some(Pause::Off), false));
+        // only the day before yesterday, so not now
+        set(|s| {
+            s.schedule.enabled = true;
+            let today = (now_ms() / 86_400_000 + 3) as usize % 7;
+            for (i, d) in s.schedule.days.iter_mut().enumerate() { (d.on, d.from, d.to) = (i == (today + 5) % 7, 60, 120) }
+        });
+        assert_eq!(status(&app), (Some(Pause::Schedule), true));
+        set(|_| ());
+        *app.setup.lock().unwrap() = Setup::walk(now_ms());
+        assert_eq!(status(&app), (Some(Pause::Setup), false));
+        let mut app = app;
+        *app.setup.lock().unwrap() = Setup::Idle;
+        app.store = Store::with_free(&app.data.join("visits"), Box::new(|_| Err(std::io::Error::other("no reading")))).unwrap();
+        assert_eq!(status(&app), (Some(Pause::Storage), false));
+        assert_eq!(serde_json::to_value(app.status.borrow().clone()).unwrap()["pause"], "storage");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, atomic::{AtomicU64, Ordering::Relaxed}};
 
 /// A person must be seen in this many of the last `WINDOW` checks.
 const NEEDED: usize = 3;
@@ -72,6 +72,7 @@ type Free = Box<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
 pub struct Store {
     dir: PathBuf,
     visits: Mutex<Vec<Visit>>,
+    changes: AtomicU64,
     /// Video written lately.
     pub usage: Usage,
     free: Free,
@@ -123,10 +124,13 @@ impl Store {
         let clips = || visits.iter().map(|v| dir.join(v.id.to_string()).join("clip.mp4"))
             .filter_map(|c| Some((modified(&c).ok()?, fs::metadata(&c).ok()?.len()))).collect();
         let usage = Usage::open(&dir.join("usage.log"), now_ms(), clips)?;
-        Ok(Self { dir: dir.into(), visits: Mutex::new(visits), usage, free })
+        Ok(Self { dir: dir.into(), visits: Mutex::new(visits), changes: AtomicU64::new(0), usage, free })
     }
 
     pub fn path(&self, id: i64) -> PathBuf { self.dir.join(id.to_string()) }
+
+    /// Changes whenever `list` does.
+    pub fn changes(&self) -> u64 { self.changes.load(Relaxed) }
 
     /// Newest first.
     pub fn list(&self) -> Vec<Visit> {
@@ -137,6 +141,7 @@ impl Store {
         fs::create_dir_all(self.path(visit.id))?;
         self.save(&visit)?;
         self.visits.lock().unwrap().push(visit);
+        self.changes.fetch_add(1, Relaxed);
         Ok(())
     }
 
@@ -145,6 +150,7 @@ impl Store {
         let mut all = self.visits.lock().unwrap();
         if let Some(v) = all.iter_mut().find(|v| v.id == id) {
             change(v);
+            self.changes.fetch_add(1, Relaxed);
             self.save(v)?;
         }
         Ok(())
@@ -158,6 +164,7 @@ impl Store {
         // after a restart
         fs::remove_file(self.path(id).join("visit.json"))?;
         all.remove(i);
+        self.changes.fetch_add(1, Relaxed);
         fs::remove_dir_all(self.path(id))?;
         Ok(true)
     }
@@ -360,7 +367,7 @@ mod tests {
 
     #[test]
     fn unknown_free_space_deletes_nothing() {
-        use std::sync::{Arc, atomic::{AtomicU64, Ordering::Relaxed}};
+        use std::sync::Arc;
         const FAILS: u64 = u64::MAX;
         // free space, and how many readings are left before it can't be read
         let (free, good) = (Arc::new(AtomicU64::new(FAILS)), Arc::new(AtomicU64::new(100)));
@@ -428,7 +435,8 @@ mod tests {
         fs::remove_file(dir.join("usage.log")).unwrap();
         let store = Store::open(&dir).unwrap();
         store.usage.add(now_ms(), 70).unwrap();
-        assert!(store.delete(1).unwrap());
+        let before = store.changes();
+        assert!(store.delete(1).unwrap() && store.changes() != before);
         assert_eq!(Store::open(&dir).unwrap().usage.recent(now_ms()), 5070);
     }
 }

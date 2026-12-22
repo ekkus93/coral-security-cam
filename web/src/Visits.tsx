@@ -21,7 +21,7 @@ function Player({ visit, close, deleted }: { visit: Visit; close: () => void; de
         : <img src={`${base}/snapshot.jpg`} alt="Snapshot of the visit" />}
       <p>
         {people(visit.people)}, {visit.end ? span(visit.end - visit.id) : 'still here'}
-        {visit.clip_seconds ? `. Clip: ${span(visit.clip_seconds * 1000)}` : !visit.end ? '. The clip appears when the visit ends.' : visit.saving ? '. The clip is still being saved.' : '. No clip.'}
+        {visit.clip_seconds ? `. Clip: ${span(visit.clip_seconds * 1000)}` : !visit.end ? '. If there is a clip, it appears after the visit.' : visit.saving ? '. The clip is still being saved.' : '. No clip.'}
       </p>
       <p role="alert" className="error">{error}</p>
       {asking ? (
@@ -42,14 +42,14 @@ function Player({ visit, close, deleted }: { visit: Visit; close: () => void; de
   )
 }
 
-export function Visits({ refresh }: { refresh: string }) {
+export function Visits({ refresh }: { refresh?: number }) {
   const [visits, setVisits] = useState<Visit[]>()
   const [open, setOpen] = useState<number>()
   const [error, setError] = useState('')
   const load = useCallback(() => {
     api<Visit[]>('GET', 'visits').then(v => { setVisits(v); setError('') }, e => setError(message(e)))
   }, [])
-  // the clip is finished a few seconds after the visit
+  // `refresh` changes with the list; the timer is for a lost connection
   useEffect(() => { load(); const t = setInterval(load, 10_000); return () => clearInterval(t) }, [load, refresh])
   const chosen = visits?.find(v => v.id === open)
   const days = Map.groupBy(visits ?? [], v => day(v.id))
@@ -68,7 +68,7 @@ export function Visits({ refresh }: { refresh: string }) {
                   <img src={`/api/visits/${v.id}/snapshot.jpg`} alt="" loading="lazy" />
                   <span>
                     <strong>{clock(v.id)}{v.end && clock(v.end) !== clock(v.id) ? `–${clock(v.end)}` : ''}</strong>
-                    <span>{people(v.people)}, {v.end ? span(v.end - v.id) : 'still here'}</span>
+                    <span>{people(v.people)}, {!v.end ? 'still here' : span(v.end - v.id) + (v.saving ? ', saving the clip…' : '')}</span>
                   </span>
                 </button>
               </li>

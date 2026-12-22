@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Icon, type IconName } from './Icon'
-import { people, soon, span, type Person, type Status } from './api'
+import { people, soon, span, type Pause, type Person, type Status } from './api'
 
 /** Live picture. A new address after each reconnect makes the browser load it again. */
 export function LivePicture({ connected = true }: { connected?: boolean }) {
@@ -29,16 +29,25 @@ export function Boxes({ people }: { people?: Person[] }) {
   })
 }
 
+const PAUSES: Record<Pause, [IconName, string]> = {
+  setup: ['pause', 'Paused for setup'],
+  off: ['pause', 'Recording is off'],
+  schedule: ['schedule', 'Outside recording hours'],
+  nobody: ['pause', 'Paused, nobody in view'],
+  clip_limit: ['check', 'Longest clip reached'],
+  daily_limit: ['disk', 'Daily video limit reached'],
+  storage: ['disk', "No video: can't use the storage"],
+}
+
 export function Live({ status, connected }: { status?: Status; connected: boolean }) {
   const [now, setNow] = useState(Date.now())
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t) }, [])
   const counted = status?.people.filter(p => !p.ignored).length ?? 0
   const [icon, note]: [IconName | undefined, string] = !status ? [undefined, '']
     : status.recording ? [undefined, 'Recording']
-    : status.paused ? ['pause', 'Paused for setup']
-    : status.armed ? ['check', 'Ready to record']
-    : status.starts ? ['schedule', `Starts ${soon(status.starts)}`]
-    : ['pause', 'Recording is off']
+    : status.pause === 'schedule' ? ['schedule', status.starts ? `Starts ${soon(status.starts)}` : PAUSES.schedule[1]]
+    : status.pause ? PAUSES[status.pause]
+    : ['check', status.visit ? 'Starting to record' : 'Ready to record']
   return (
     <section aria-label="Live view">
       <div className={'window' + (status?.occupied ? ' occupied' : '')}>

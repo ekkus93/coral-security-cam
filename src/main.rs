@@ -87,6 +87,7 @@ fn run(data: PathBuf, tflite: String, model: String, listen: SocketAddr, camera:
         setup: Default::default(),
         status: watch::channel(Status::default()).0,
         live: watch::channel(Arc::default()).0,
+        capture: Default::default(),
         stop: Default::default(),
         data,
     });

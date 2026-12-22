@@ -90,7 +90,7 @@ function Camera() {
       </nav>
       <main>
         {!connected && <p role="alert" className="notice"><Icon name="offline" />Connection to the camera lost. Trying again…</p>}
-        {page === 'watch' ? <div className="watch"><Live status={status} connected={connected} /><Visits refresh={`${status?.recording}`} /></div>
+        {page === 'watch' ? <div className="watch"><Live status={status} connected={connected} /><Visits refresh={status?.visits} /></div>
           : page === 'setup' ? <SetupPage status={status} finish={() => visit('watch')} />
           : <SettingsPage section={section} open={s => visit(s ? `settings/${s}` : 'settings')} />}
       </main>
