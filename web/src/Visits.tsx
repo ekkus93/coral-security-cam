@@ -21,7 +21,7 @@ function Player({ visit, close, deleted }: { visit: Visit; close: () => void; de
         : <img src={`${base}/snapshot.jpg`} alt="Snapshot of the visit" />}
       <p>
         {people(visit.people)}, {visit.end ? span(visit.end - visit.id) : 'still here'}
-        {visit.clip_seconds ? `. Clip: ${span(visit.clip_seconds * 1000)}` : visit.end ? '. No clip.' : '. The clip appears when the visit ends.'}
+        {visit.clip_seconds ? `. Clip: ${span(visit.clip_seconds * 1000)}` : !visit.end ? '. The clip appears when the visit ends.' : visit.saving ? '. The clip is still being saved.' : '. No clip.'}
       </p>
       <p role="alert" className="error">{error}</p>
       {asking ? (
@@ -35,7 +35,7 @@ function Player({ visit, close, deleted }: { visit: Visit; close: () => void; de
       ) : (
         <div className="actions">
           {visit.clip_seconds && <a className="button tonal" href={`${base}/clip.mp4`} download={`visit-${name}.mp4`}><Icon name="download" />Download clip</a>}
-          {visit.end && <button onClick={() => setAsking(true)}><Icon name="delete" />Delete</button>}
+          {visit.end && !visit.saving && <button onClick={() => setAsking(true)}><Icon name="delete" />Delete</button>}
         </div>
       )}
     </dialog>

@@ -3,8 +3,8 @@
 
 use crate::Result;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 /// Ticks per second of all sample times.
 pub const TIMESCALE: u64 = 90_000;
@@ -69,8 +69,19 @@ fn words(w: &[u32]) -> Vec<u8> {
 }
 const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
 
+/// Bytes that are ready to be appended to a clip.
+pub struct Part { bytes: Vec<u8>, ticks: u64, duration_at: u64, sets: (Vec<u8>, Vec<u8>) }
+
+impl Part {
+    /// All that will be written, including boxes and headers.
+    pub fn size(&self) -> u64 { self.bytes.len() as u64 }
+}
+
 pub struct Mp4Writer {
-    out: BufWriter<File>,
+    path: PathBuf,
+    /// Created with the first chunk, so that there are no empty clips.
+    out: Option<File>,
+    len: u64,
     size: (u16, u16),
     sets: Option<(Vec<u8>, Vec<u8>)>,
     duration_at: u64,
@@ -79,25 +90,24 @@ pub struct Mp4Writer {
 }
 
 impl Mp4Writer {
-    pub fn create(path: &Path, width: u16, height: u16) -> Result<Self> {
-        Ok(Self { out: BufWriter::new(File::create(path)?), size: (width, height), sets: None, duration_at: 0, sequence: 0, time: 0 })
+    pub fn new(path: &Path, width: u16, height: u16) -> Self {
+        Self { path: path.into(), out: None, len: 0, size: (width, height), sets: None, duration_at: 0, sequence: 0, time: 0 }
     }
 
     pub fn seconds(&self) -> f64 {
         self.time as f64 / TIMESCALE as f64
     }
 
-    /// Appends pictures starting with a key frame.
-    pub fn write_chunk(&mut self, samples: &[Sample], sets: &(Vec<u8>, Vec<u8>)) -> Result<()> {
-        match &self.sets {
-            None => { self.write_header(sets)?; self.sets = Some(sets.clone()) }
+    /// Puts pictures, starting with a key frame, into the form for `append`.
+    pub fn prepare(&self, samples: &[Sample], sets: &(Vec<u8>, Vec<u8>)) -> Result<Part> {
+        let (mut bytes, duration_at) = match &self.sets {
+            None => self.header(sets)?,
             Some(s) if s != sets => return Err("H.264 parameters changed within a clip".into()),
-            Some(_) => {}
-        }
+            Some(_) => (vec![], self.duration_at),
+        };
         if !samples.first().is_some_and(|s| s.key) {
             return Err("chunk doesn't start with a key frame".into());
         }
-        self.sequence += 1;
         let mut run = vec![];
         for s in samples {
             run.extend(words(&[s.duration, s.data.len() as u32, if s.key { 0x0200_0000 } else { 0x0101_0000 }]));
@@ -106,33 +116,50 @@ impl Mp4Writer {
             let trun = boxed(b"trun", &[&words(&[0x0000_0701, samples.len() as u32, offset]), &run]);
             let tfdt = boxed(b"tfdt", &[&words(&[0x0100_0000]), &self.time.to_be_bytes()]);
             let traf = boxed(b"traf", &[&boxed(b"tfhd", &[&words(&[0x0002_0000, 1])]), &tfdt, &trun]);
-            boxed(b"moof", &[&boxed(b"mfhd", &[&words(&[0, self.sequence])]), &traf])
+            boxed(b"moof", &[&boxed(b"mfhd", &[&words(&[0, self.sequence + 1])]), &traf])
         };
         let len = moof(0).len() as u32;
-        let head = moof(len + 8);
-        self.out.write_all(&head)?;
-        let bytes: usize = samples.iter().map(|s| s.data.len()).sum();
-        self.out.write_all(&words(&[bytes as u32 + 8]))?;
-        self.out.write_all(b"mdat")?;
-        for s in samples { self.out.write_all(&s.data)? }
-        self.time += samples.iter().map(|s| u64::from(s.duration)).sum::<u64>();
-        self.out.flush()?;
+        bytes.extend(moof(len + 8));
+        bytes.extend(words(&[samples.iter().map(|s| s.data.len()).sum::<usize>() as u32 + 8]));
+        bytes.extend(b"mdat");
+        for s in samples { bytes.extend(&s.data) }
+        Ok(Part { bytes, ticks: samples.iter().map(|s| u64::from(s.duration)).sum(), duration_at, sets: sets.clone() })
+    }
+
+    /// Writes a part made by `prepare`. If that fails, for example because the
+    /// disk is full, the clip stays as it was.
+    pub fn append(&mut self, part: Part) -> Result<()> {
+        if self.out.is_none() { self.out = Some(File::create(&self.path)?) }
+        let Some(out) = &mut self.out else { return Err("no clip file".into()) };
+        if let Err(e) = out.write_all(&part.bytes) {
+            out.set_len(self.len)?;
+            out.seek(SeekFrom::Start(self.len))?;
+            return Err(e.into());
+        }
+        self.len += part.size();
+        self.time += part.ticks;
+        self.sequence += 1;
+        (self.duration_at, self.sets) = (part.duration_at, Some(part.sets));
         Ok(())
+    }
+
+    pub fn write_chunk(&mut self, samples: &[Sample], sets: &(Vec<u8>, Vec<u8>)) -> Result<()> {
+        self.append(self.prepare(samples, sets)?)
     }
 
     /// Fills in the total length and syncs to disk. Returns seconds.
     pub fn finish(mut self) -> Result<f64> {
-        if self.duration_at > 0 {
+        if let Some(out) = &mut self.out && self.time > 0 {
             let ms = (self.time * 1000 / TIMESCALE) as u32;
-            self.out.seek(SeekFrom::Start(self.duration_at))?;
-            self.out.write_all(&ms.to_be_bytes())?;
+            out.seek(SeekFrom::Start(self.duration_at))?;
+            out.write_all(&ms.to_be_bytes())?;
+            out.sync_all()?;
         }
-        self.out.flush()?;
-        self.out.get_ref().sync_all()?;
         Ok(self.seconds())
     }
 
-    fn write_header(&mut self, (sps, pps): &(Vec<u8>, Vec<u8>)) -> Result<()> {
+    /// The start of the file, and where the total length goes.
+    fn header(&self, (sps, pps): &(Vec<u8>, Vec<u8>)) -> Result<(Vec<u8>, u64)> {
         if sps.len() < 4 { return Err("bad SPS".into()) }
         let (w, h) = self.size;
         let ftyp = boxed(b"ftyp", &[b"iso5", &words(&[512]), b"iso5iso6mp41"]);
@@ -154,11 +181,9 @@ impl Mp4Writer {
         let trex = boxed(b"trex", &[&words(&[0, 1, 1, 0, 0, 0])]);
         let trak = boxed(b"trak", &[&tkhd, &mdia]);
         // moov header + mvhd + trak + mvex header + mehd header and version
-        self.duration_at = (ftyp.len() + 8 + mvhd.len() + trak.len() + 8 + 12) as u64;
+        let duration_at = (ftyp.len() + 8 + mvhd.len() + trak.len() + 8 + 12) as u64;
         let moov = boxed(b"moov", &[&mvhd, &trak, &boxed(b"mvex", &[&mehd, &trex])]);
-        self.out.write_all(&ftyp)?;
-        self.out.write_all(&moov)?;
-        Ok(())
+        Ok(([ftyp, moov].concat(), duration_at))
     }
 }
 
@@ -202,12 +227,13 @@ fn moof_ticks(b: &[u8]) -> Result<u64> {
     Ok(samples.as_chunks::<12>().0.iter().map(|s| u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))).sum())
 }
 
-/// Cuts off a chunk that a power cut left half written. Returns the clip's
-/// length in seconds, or `None` if it holds no complete chunk.
+/// Cuts off a chunk that a power cut left half written and fills in the
+/// length. Returns that in seconds, or `None` if there is no complete chunk.
 pub fn repair(path: &Path) -> Result<Option<f64>> {
     let mut f = File::options().read(true).write(true).open(path)?;
     let len = f.metadata()?.len();
     let (mut at, mut good, mut ticks, mut pending) = (0, 0, 0u64, 0u64);
+    let mut duration_at = None;
     while at + 8 <= len {
         f.seek(SeekFrom::Start(at))?;
         let mut head = [0; 8];
@@ -218,15 +244,25 @@ pub fn repair(path: &Path) -> Result<Option<f64>> {
             b"moof" => {
                 let mut b = vec![0; size as usize - 8];
                 f.read_exact(&mut b)?;
-                pending = moof_ticks(&b)?;
+                let Ok(t) = moof_ticks(&b) else { break };
+                pending = t;
             }
-            b"mdat" => { ticks += pending; good = at + size }
+            b"moov" if size < 1 << 20 => {
+                let mut b = vec![0; size as usize - 8];
+                f.read_exact(&mut b)?;
+                duration_at = b.windows(4).position(|w| w == b"mehd").map(|i| at + 8 + i as u64 + 8);
+            }
+            b"mdat" => { ticks += pending; pending = 0; good = at + size }
             _ => {}
         }
         at += size;
     }
     if ticks == 0 { return Ok(None) }
     f.set_len(good)?;
+    if let Some(at) = duration_at {
+        f.seek(SeekFrom::Start(at))?;
+        f.write_all(&((ticks * 1000 / TIMESCALE) as u32).to_be_bytes())?;
+    }
     f.sync_all()?;
     Ok(Some(ticks as f64 / TIMESCALE as f64))
 }
@@ -249,28 +285,52 @@ mod tests {
     #[test]
     fn length_lands_in_mehd() {
         let path = crate::test_dir().join(format!("mp4-test-{}.mp4", std::process::id()));
-        let mut w = Mp4Writer::create(&path, 1280, 720).unwrap();
+        let mut w = Mp4Writer::new(&path, 1280, 720);
         let sets = (vec![0x67, 66, 0, 31], vec![0x68, 1]);
         let sample = |key| Sample { data: vec![0, 0, 0, 1, 9], key, duration: 6000 };
         w.write_chunk(&[sample(true), sample(false)], &sets).unwrap();
         assert!(w.write_chunk(&[sample(false)], &sets).is_err());
+        let part = w.prepare(&[sample(true)], &sets).unwrap();
+        assert_eq!(part.size(), 8 + 16 + 8 + 16 + 20 + 20 + 12 + 8 + 5, "all boxes and one picture");
         assert!((w.finish().unwrap() - 0.1333).abs() < 0.001);
         let file = std::fs::read(&path).unwrap();
         // cut in the middle of a second chunk
         let mut cut = file.clone();
         let second = file.windows(4).position(|w| w == b"moof").unwrap() - 4;
         cut.extend(&file[second..file.len() - 3]);
+        // never finished, so the length is still missing
+        let at = file.windows(4).position(|w| w == b"mehd").unwrap() + 8;
+        cut[at..at + 4].fill(0);
         std::fs::write(&path, &cut).unwrap();
         assert!((repair(&path).unwrap().unwrap() - 0.1333).abs() < 0.001);
         assert_eq!(std::fs::read(&path).unwrap(), file);
         std::fs::write(&path, &file[..second + 9]).unwrap();
         assert_eq!(repair(&path).unwrap(), None);
         std::fs::remove_file(&path).unwrap();
-        let at = file.windows(4).position(|w| w == b"mehd").unwrap();
-        assert_eq!(file[at + 8..at + 12], 133u32.to_be_bytes());
+        assert_eq!(file[at..at + 4], 133u32.to_be_bytes());
         // the boxes add up to the file
         let mut i = 0;
         while i < file.len() { i += u32::from_be_bytes(file[i..i + 4].try_into().unwrap()) as usize }
         assert_eq!(i, file.len());
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_clip_as_it_was() {
+        let path = crate::test_dir().join("mp4-full-test.mp4");
+        let sets = (vec![0x67, 66, 0, 31], vec![0x68, 1]);
+        let sample = Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 6000 };
+        let mut w = Mp4Writer::new(&path, 1280, 720);
+        w.write_chunk(std::slice::from_ref(&sample), &sets).unwrap();
+        // /dev/full fails like a full disk
+        let real = w.out.replace(File::options().write(true).open("/dev/full").unwrap());
+        assert!(w.write_chunk(std::slice::from_ref(&sample), &sets).is_err());
+        w.out = real;
+        w.write_chunk(std::slice::from_ref(&sample), &sets).unwrap();
+        assert!((w.finish().unwrap() - 2.0 / 15.0).abs() < 0.001);
+        assert!((repair(&path).unwrap().unwrap() - 2.0 / 15.0).abs() < 0.001);
+        // nothing written, no file
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(Mp4Writer::new(&path, 1280, 720).finish().unwrap(), 0.0);
+        assert!(!path.exists());
     }
 }

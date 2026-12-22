@@ -1,10 +1,11 @@
 //! Decides when someone is in the room, and stores the visits.
 //! Each visit is a directory: visit.json, snapshot.jpg, clip.mp4.
 
-use crate::{Result, settings::write_atomic};
+use crate::{Result, mp4, pipeline::now_ms, settings::write_atomic, usage::Usage};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -45,7 +46,10 @@ impl Presence {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Space on the disk that visits leave free.
+const KEEP_FREE: u64 = 300 << 20;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Visit {
     /// Start in ms since 1970; also the directory name.
     pub id: i64,
@@ -53,16 +57,31 @@ pub struct Visit {
     pub end: Option<i64>,
     pub people: usize,
     pub clip_seconds: Option<f64>,
+    /// The clip isn't complete yet, which can be so after the visit's end.
+    #[serde(default)]
+    pub saving: bool,
 }
+
+impl Visit {
+    /// Nothing is written to it any more, so it can be deleted.
+    fn finished(&self) -> bool { self.end.is_some() && !self.saving }
+}
+
+type Free = Box<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
 
 pub struct Store {
     dir: PathBuf,
     visits: Mutex<Vec<Visit>>,
+    /// Video written lately.
+    pub usage: Usage,
+    free: Free,
 }
 
 impl Store {
-    /// Reads all visits; one cut off by a crash or power cut is closed.
-    pub fn open(dir: &Path) -> Result<Self> {
+    /// Reads all visits; one cut off by a crash or power cut is completed.
+    pub fn open(dir: &Path) -> Result<Self> { Self::with_free(dir, Box::new(free_bytes)) }
+
+    pub(crate) fn with_free(dir: &Path, free: Free) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let mut visits = vec![];
         for entry in fs::read_dir(dir)? {
@@ -70,7 +89,7 @@ impl Store {
             let data = match fs::read(path.join("visit.json")) {
                 Ok(data) => data,
                 // deleting was interrupted, see `delete`
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.file_name().is_some_and(|n| n.to_string_lossy().parse::<i64>().is_ok()) => {
+                Err(e) if e.kind() == ErrorKind::NotFound && path.file_name().is_some_and(|n| n.to_string_lossy().parse::<i64>().is_ok()) => {
                     fs::remove_dir_all(&path)?;
                     continue;
                 }
@@ -81,16 +100,30 @@ impl Store {
                 continue;
             };
             if path.file_name().and_then(|n| n.to_str()) != Some(&v.id.to_string()) { continue }
-            if v.end.is_none() {
-                let modified = fs::metadata(path.join("visit.json"))?.modified()?;
-                v.end = Some(modified.duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64);
-                v.clip_seconds = crate::mp4::repair(&path.join("clip.mp4")).unwrap_or(None);
+            let clip = path.join("clip.mp4");
+            // older versions didn't note that a clip was incomplete
+            if !v.finished() || (v.clip_seconds.is_none() && clip.exists()) {
+                if v.end.is_none() { v.end = Some(modified(&path.join("visit.json"))?.max(v.id)) }
+                v.clip_seconds = match mp4::repair(&clip) {
+                    Ok(None) => { fs::remove_file(&clip)?; None }
+                    Ok(seconds) => seconds,
+                    Err(e) => {
+                        if !is_missing(&e) { eprintln!("can't repair {}: {e}", clip.display()) }
+                        None
+                    }
+                };
+                v.saving = false;
                 write_atomic(&path.join("visit.json"), &serde_json::to_vec(&v)?)?;
             }
             visits.push(v);
         }
         visits.sort_by_key(|v| v.id);
-        Ok(Self { dir: dir.into(), visits: Mutex::new(visits) })
+        // Before this file existed, only the clips that are left tell what was
+        // written; deleted ones can't be counted.
+        let clips = || visits.iter().map(|v| dir.join(v.id.to_string()).join("clip.mp4"))
+            .filter_map(|c| Some((modified(&c).ok()?, fs::metadata(&c).ok()?.len()))).collect();
+        let usage = Usage::open(&dir.join("usage.log"), now_ms(), clips)?;
+        Ok(Self { dir: dir.into(), visits: Mutex::new(visits), usage, free })
     }
 
     pub fn path(&self, id: i64) -> PathBuf { self.dir.join(id.to_string()) }
@@ -98,12 +131,6 @@ impl Store {
     /// Newest first.
     pub fn list(&self) -> Vec<Visit> {
         self.visits.lock().unwrap().iter().rev().cloned().collect()
-    }
-
-    /// Bytes of the clips of visits that began at `since` or later.
-    pub fn clip_bytes(&self, since: i64) -> u64 {
-        let ids: Vec<i64> = self.visits.lock().unwrap().iter().map(|v| v.id).filter(|id| *id >= since).collect();
-        ids.iter().filter_map(|id| fs::metadata(self.path(*id).join("clip.mp4")).ok()).map(|m| m.len()).sum()
     }
 
     pub fn add(&self, visit: Visit) -> Result<()> {
@@ -126,7 +153,7 @@ impl Store {
     /// Deletes a finished visit. False if there is none with this id.
     pub fn delete(&self, id: i64) -> Result<bool> {
         let mut all = self.visits.lock().unwrap();
-        let Some(i) = all.iter().position(|v| v.id == id && v.end.is_some()) else { return Ok(false) };
+        let Some(i) = all.iter().position(|v| v.id == id && v.finished()) else { return Ok(false) };
         // first, as a visit without this file no longer exists for emails and
         // after a restart
         fs::remove_file(self.path(id).join("visit.json"))?;
@@ -135,15 +162,31 @@ impl Store {
         Ok(true)
     }
 
+    /// Free space on the disk, or `None` if that can't be found out.
+    pub fn free_mb(&self) -> Option<u64> { (self.free)(&self.dir).ok().map(|b| b >> 20) }
+
     /// Deletes the oldest finished visits until they fit in `limit_mb` and
-    /// at least `keep_free_mb` stay free on the disk.
-    pub fn cleanup(&self, limit_mb: u32, keep_free_mb: u64) -> Result<()> {
+    /// enough space stays free on the disk.
+    pub fn cleanup(&self, limit_mb: u32) { self.make_room(Some(limit_mb), 0); }
+
+    /// Whether `bytes` more can be written, after deleting old visits if needed.
+    pub fn room_for(&self, bytes: u64) -> bool { self.make_room(None, bytes) }
+
+    /// Stops deleting at the first problem: a wrong idea of the free space
+    /// must not cost any visits.
+    fn make_room(&self, limit_mb: Option<u32>, bytes: u64) -> bool {
         loop {
-            let ids: Vec<i64> = self.visits.lock().unwrap().iter().filter(|v| v.end.is_some()).map(|v| v.id).collect();
-            let used: u64 = self.visits.lock().unwrap().iter().map(|v| dir_size(&self.path(v.id))).sum();
-            if used <= u64::from(limit_mb) << 20 && free_mb(&self.dir) >= keep_free_mb { return Ok(()) }
-            let Some(&oldest) = ids.first() else { return Ok(()) };
-            self.delete(oldest)?;
+            let enough = match (self.free)(&self.dir) {
+                Ok(free) => free >= KEEP_FREE + bytes,
+                Err(e) => { eprintln!("can't find out the free space: {e}"); return false }
+            };
+            let fits = limit_mb.is_none_or(|mb| {
+                self.visits.lock().unwrap().iter().map(|v| dir_size(&self.path(v.id))).sum::<u64>() <= u64::from(mb) << 20
+            });
+            if enough && fits { return true }
+            let oldest = self.visits.lock().unwrap().iter().find(|v| v.finished()).map(|v| v.id);
+            let Some(oldest) = oldest else { return enough };
+            if let Err(e) = self.delete(oldest) { eprintln!("can't delete visit {oldest}: {e}"); return false }
             eprintln!("deleted visit {oldest} to free space");
         }
     }
@@ -214,15 +257,22 @@ impl Crowd {
     }
 }
 
-pub fn free_mb(dir: &Path) -> u64 {
-    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return 0 };
+fn free_bytes(dir: &Path) -> io::Result<u64> {
+    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
     // SAFETY: statvfs fills the struct on success; the path is a C string.
     unsafe {
         let mut s: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(path.as_ptr(), &mut s) != 0 { return 0 }
-        (s.f_bavail as u64 * s.f_frsize as u64) >> 20
+        if libc::statvfs(path.as_ptr(), &mut s) != 0 { return Err(io::Error::last_os_error()) }
+        Ok(s.f_bavail as u64 * s.f_frsize as u64)
     }
 }
+
+/// In ms since 1970.
+fn modified(path: &Path) -> Result<i64> {
+    Ok(fs::metadata(path)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64)
+}
+
+fn is_missing(e: &crate::Error) -> bool { e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) }
 
 #[cfg(test)]
 mod tests {
@@ -278,27 +328,107 @@ mod tests {
     fn stores_and_cleans_up() {
         let dir = crate::test_dir().join(format!("visits-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let store = Store::open(&dir).unwrap();
+        let store = Store::with_free(&dir, Box::new(|_| Ok(1 << 40))).unwrap();
         for id in 1..=3 {
-            store.add(Visit { id, end: None, people: 1, clip_seconds: None }).unwrap();
+            store.add(Visit { id, end: None, people: 1, clip_seconds: None, saving: false }).unwrap();
             fs::write(store.path(id).join("clip.mp4"), vec![0; 600 << 10]).unwrap();
         }
-        assert_eq!(store.clip_bytes(2), 1200 << 10);
         assert!(!store.delete(1).unwrap(), "a running visit can't be deleted");
         for id in 1..=2 { store.update(id, |v| v.end = Some(id + 10)).unwrap() }
-        store.cleanup(1, 0).unwrap();
+        store.cleanup(1);
         assert_eq!(store.list().iter().map(|v| v.id).collect::<Vec<_>>(), [3]);
         // reopening closes the visit that was cut off
         let store = Store::open(&dir).unwrap();
         assert!(store.list()[0].end.is_some());
         assert!(store.delete(3).unwrap() && !store.path(3).exists());
         // an interrupted deletion is completed
-        store.add(Visit { id: 4, end: Some(5), people: 1, clip_seconds: None }).unwrap();
+        store.add(Visit { id: 4, end: Some(5), people: 1, clip_seconds: None, saving: false }).unwrap();
         fs::write(store.path(4).join("more-4.jpg"), b"picture").unwrap();
         fs::remove_file(store.path(4).join("visit.json")).unwrap();
         fs::create_dir(dir.join("other")).unwrap();
         let store = Store::open(&dir).unwrap();
         assert!(store.list().is_empty() && !store.path(4).exists() && dir.join("other").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn fresh(name: &str) -> PathBuf {
+        let dir = crate::test_dir().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+    fn ids(s: &Store) -> Vec<i64> { s.list().iter().rev().map(|v| v.id).collect() }
+
+    #[test]
+    fn unknown_free_space_deletes_nothing() {
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering::Relaxed}};
+        const FAILS: u64 = u64::MAX;
+        // free space, and how many readings are left before it can't be read
+        let (free, good) = (Arc::new(AtomicU64::new(FAILS)), Arc::new(AtomicU64::new(100)));
+        let (f, g) = (free.clone(), good.clone());
+        let store = Store::with_free(&fresh("space-test"), Box::new(move |_| {
+            let bytes = f.load(Relaxed);
+            if bytes == FAILS || g.fetch_sub(1, Relaxed) == 0 { f.store(FAILS, Relaxed); return Err(io::Error::other("no reading")) }
+            Ok(bytes)
+        })).unwrap();
+        for id in 1..=4 { store.add(Visit { id, end: Some(id), ..Default::default() }).unwrap() }
+        store.update(1, |v| v.saving = true).unwrap();
+        store.cleanup(1000);
+        assert!(!store.room_for(1) && store.free_mb().is_none());
+        assert_eq!(ids(&store), [1, 2, 3, 4]);
+        // really full, but the second reading fails
+        free.store(0, Relaxed);
+        good.store(1, Relaxed);
+        store.cleanup(1000);
+        assert_eq!(ids(&store), [1, 3, 4], "the oldest one that is finished");
+        free.store(0, Relaxed);
+        good.store(100, Relaxed);
+        assert!(store.free_mb() == Some(0) && !store.room_for(1));
+        assert_eq!(ids(&store), [1]);
+        assert!(!store.delete(1).unwrap(), "its clip is still being saved");
+        free.store(KEEP_FREE + 5, Relaxed);
+        assert!(store.room_for(5) && !store.room_for(6));
+    }
+
+    #[test]
+    fn completes_interrupted_clips() {
+        let dir = fresh("recover-test");
+        let store = Store::open(&dir).unwrap();
+        let sets = (vec![0x67, 66, 0, 31], vec![0x68, 1]);
+        let clip = |id: i64, chunks: usize| {
+            let mut w = mp4::Mp4Writer::new(&store.path(id).join("clip.mp4"), 1280, 720);
+            for _ in 0..chunks { w.write_chunk(&[mp4::Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 90_000 }], &sets).unwrap() }
+        };
+        for id in 1..=6 { store.add(Visit { id, end: Some(id + 5), saving: id != 2, ..Default::default() }).unwrap() }
+        clip(1, 2);
+        clip(2, 2); // as left by an older version
+        clip(3, 2);
+        let path = store.path(3).join("clip.mp4");
+        let whole = fs::read(&path).unwrap();
+        fs::write(&path, &whole[..whole.len() - 3]).unwrap();
+        fs::write(store.path(4).join("clip.mp4"), b"").unwrap();
+        // 5 never got a clip, 6 was still going on
+        store.update(6, |v| v.end = None).unwrap();
+        for _ in 0..2 {
+            let all = Store::open(&dir).unwrap();
+            let mut seen = all.list();
+            seen.reverse();
+            assert_eq!(seen.iter().map(|v| v.clip_seconds).collect::<Vec<_>>(), [Some(2.0), Some(2.0), Some(1.0), None, None, None]);
+            assert!(seen.iter().all(|v| v.finished() && v.end.unwrap() >= v.id) && seen[0].end == Some(6));
+            assert!(!all.path(4).join("clip.mp4").exists());
+        }
+    }
+
+    #[test]
+    fn deleting_a_clip_does_not_refund_its_bytes() {
+        let dir = fresh("refund-test");
+        let store = Store::open(&dir).unwrap();
+        store.add(Visit { id: 1, end: Some(2), clip_seconds: Some(1.0), ..Default::default() }).unwrap();
+        fs::write(store.path(1).join("clip.mp4"), vec![0; 5000]).unwrap();
+        // an update from a version that didn't keep count
+        fs::remove_file(dir.join("usage.log")).unwrap();
+        let store = Store::open(&dir).unwrap();
+        store.usage.add(now_ms(), 70).unwrap();
+        assert!(store.delete(1).unwrap());
+        assert_eq!(Store::open(&dir).unwrap().usage.recent(now_ms()), 5070);
     }
 }

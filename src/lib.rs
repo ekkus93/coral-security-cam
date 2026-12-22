@@ -9,6 +9,7 @@ pub mod schedule;
 pub mod settings;
 pub mod setup;
 pub mod sysinfo;
+pub mod usage;
 pub mod visits;
 pub mod web;
 

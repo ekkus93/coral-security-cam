@@ -57,7 +57,7 @@ export function Live({ status, connected }: { status?: Status; connected: boolea
       </div>
       {status && <p className="health">
         <span><Icon name="heat" />Camera at {Math.round(status.temperature)} °C</span>
-        <span><Icon name="disk" />{(status.free_mb / 1024).toFixed(1)} GB free</span>
+        <span><Icon name="disk" />{status.free_mb === null ? 'Free space unknown' : `${(status.free_mb / 1024).toFixed(1)} GB free`}</span>
       </p>}
     </section>
   )

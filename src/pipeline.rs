@@ -12,7 +12,7 @@ use crate::{
     settings::{Settings, write_atomic},
     setup::Setup,
     sysinfo::temperature,
-    visits::{Change, Count, Crowd, Presence, Store, Visit, free_mb},
+    visits::{Change, Count, Crowd, Presence, Store, Visit},
 };
 use openh264::{
     OpenH264API,
@@ -43,7 +43,8 @@ const MAX_WAITING: usize = 6;
 /// Recording pauses when nobody has been seen for this long.
 const PAUSE_AFTER_MS: i64 = 5000;
 const BITRATE: u32 = 2_000_000;
-const KEEP_FREE_MB: u64 = 300;
+/// Space for what is written along with a chunk, such as pictures.
+const SPARE: u64 = 1 << 20;
 /// A snapshot must be this much better to replace the last one, to spare the flash storage.
 const BETTER: f32 = 0.03;
 
@@ -64,7 +65,8 @@ pub struct Status {
     /// Outside the schedule: when recording starts again.
     pub starts: Option<i64>,
     pub temperature: f64,
-    pub free_mb: u64,
+    /// `None` if it can't be found out.
+    pub free_mb: Option<u64>,
 }
 
 /// Shared by the pipeline and the web server.
@@ -92,7 +94,7 @@ enum Record { Frame(Arc<Frame>), Start(i64, Period), Stop }
 
 /// Encoded chunk, or an error.
 type Encoded = Result<(Vec<Sample>, (Vec<u8>, Vec<u8>))>;
-struct ChunkJob { frames: Vec<Arc<Frame>>, end: Instant, reply: mpsc::Sender<Encoded> }
+struct ChunkJob { frames: Vec<Arc<Frame>>, durations: Vec<u32>, reply: mpsc::Sender<Encoded> }
 enum Write { Open(i64), Chunk(mpsc::Receiver<Encoded>), Close }
 
 /// Runs until something fails (`Err`) or `app.stop` is set (`Ok`).
@@ -100,6 +102,7 @@ pub fn run(app: Arc<App>, tflite: String, model: String, device: String) -> Resu
     let (failed_tx, failed) = mpsc::channel::<String>();
     let last_seen = Arc::new(AtomicI64::new(0));
     let waiting = Arc::new(AtomicUsize::new(0));
+    let stopped = Arc::new(AtomicI64::new(0));
     let mut threads = vec![];
     let stopping = app.clone();
     let mut start = |name: &'static str, work: Box<dyn FnOnce() -> Result<()> + Send>| {
@@ -130,9 +133,9 @@ pub fn run(app: Arc<App>, tflite: String, model: String, device: String) -> Resu
         let (rx, waiting) = (chunk_rx.clone(), waiting.clone());
         start(name, Box::new(move || encode(&rx, &waiting)))?;
     }
-    { let app = app.clone(); start("clip writer", Box::new(move || write_clips(&app, &write_rx)))?; }
+    { let (app, stopped) = (app.clone(), stopped.clone()); start("clip writer", Box::new(move || write_clips(&app, &write_rx, &stopped)))?; }
     { let (app, seen, waiting) = (app.clone(), last_seen.clone(), waiting.clone());
-      start("recorder", Box::new(move || record(&app, &record_rx, &chunk_tx, &write_tx, &seen, &waiting)))?; }
+      start("recorder", Box::new(move || record(&app, &record_rx, &chunk_tx, &write_tx, &seen, &waiting, &stopped)))?; }
     { let app = app.clone(); start("live view", Box::new(move || live(&app, &live_rx)))?; }
     { let (app, tx) = (app.clone(), record_tx.clone());
       start("detection", Box::new(move || detect(&app, &detect_rx, &tx, &last_seen, &tflite, &model)))?; }
@@ -195,7 +198,8 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
         watcher.see(&f, &found, now_ms())?;
     }
     // the camera has closed
-    watcher.finish()
+    watcher.finish();
+    Ok(())
 }
 
 /// Readers see the old or the new picture, never half of one. The visit goes
@@ -234,8 +238,9 @@ struct Watcher<'a> {
     /// For the live status, which goes on during pauses.
     presence: Presence,
     evidence: Evidence,
-    slow_values: (Instant, f64, u64),
+    slow_values: (Instant, f64, Option<u64>),
     last_save: Instant,
+    last_problem: Option<Instant>,
 }
 
 impl<'a> Watcher<'a> {
@@ -243,7 +248,7 @@ impl<'a> Watcher<'a> {
         Ok(Self {
             app, record, last_seen, enc: JpegEncoder::new(85, Chroma::Half)?,
             presence: Presence::default(), evidence: Evidence::default(),
-            slow_values: (Instant::now() - Duration::from_secs(60), 0.0, 0), last_save: Instant::now(),
+            slow_values: (Instant::now() - Duration::from_secs(60), 0.0, None), last_save: Instant::now(), last_problem: None,
         })
     }
 
@@ -269,13 +274,18 @@ impl<'a> Watcher<'a> {
         let current = app.gate.check(now);
         let period = if allowed(f.period) && f.period == current { current } else { 0 };
         if period != self.evidence.period {
-            self.finish()?;
+            self.finish();
             self.evidence = Evidence { period, ..Evidence::default() };
         }
-        if allowed(period) { self.record_visit(f, &people, &settings, now)? }
+        if allowed(period) && let Err(e) = self.record_visit(f, &people, &settings, now) {
+            // such as a full disk; the live view goes on
+            self.problem(&*e);
+            // tries again when the person is still there
+            if self.evidence.running.is_none() { self.evidence = Evidence { period, ..Evidence::default() } }
+        }
 
         if self.slow_values.0.elapsed() > Duration::from_secs(5) {
-            self.slow_values = (Instant::now(), temperature(), free_mb(&app.data));
+            self.slow_values = (Instant::now(), temperature(), app.store.free_mb());
         }
         app.status.send_modify(|s| {
             if s.occupied != self.presence.occupied || s.since == 0 { s.since = now }
@@ -302,12 +312,12 @@ impl<'a> Watcher<'a> {
         if count >= steady_count { e.complete = Some((f.clone(), boxes.clone())) }
 
         match e.presence.update(now, count > 0, settings.empty_after) {
-            Some(Change::Left) => return self.finish(),
+            Some(Change::Left) => { self.finish(); return Ok(()) }
             Some(Change::Arrived) => {
-                let visit = Visit { id: now, end: None, people: steady_count.max(1), clip_seconds: None };
-                app.store.cleanup(settings.storage_mb, KEEP_FREE_MB)?;
+                let visit = Visit { id: now, end: None, people: steady_count.max(1), clip_seconds: None, saving: true };
+                app.store.cleanup(settings.storage_mb);
                 app.store.add(visit.clone())?;
-                let reported = app.mail.arrived(now)?;
+                let reported = app.mail.arrived(now).unwrap_or_else(|e| { eprintln!("can't queue the email for visit {now}: {e}"); false });
                 self.record.send(Record::Start(now, f.period))?;
                 e.running = Some(Running { crowd: Crowd::new(now, visit.people), visit, best: 0.0, reported });
             }
@@ -332,62 +342,113 @@ impl<'a> Watcher<'a> {
         if more || self.last_save.elapsed() > Duration::from_secs(600) {
             self.last_save = Instant::now();
             app.store.update(id, |s| s.people = r.visit.people)?;
-            app.store.cleanup(settings.storage_mb, KEEP_FREE_MB)?;
+            app.store.cleanup(settings.storage_mb);
         }
         Ok(())
     }
 
     /// Ends the running visit, if there is one.
-    fn finish(&mut self) -> Result<()> {
-        let Some(r) = self.evidence.running.take() else { return Ok(()) };
-        self.record.send(Record::Stop)?;
+    fn finish(&mut self) {
+        let Some(r) = self.evidence.running.take() else { return };
+        // the recorder is only gone if everything is about to stop
+        let _ = self.record.send(Record::Stop);
         // the clock may have been set back meanwhile
         let end = self.evidence.presence.last_seen.max(r.visit.id);
-        self.app.store.update(r.visit.id, |s| { s.end = Some(end); s.people = r.visit.people })?;
+        if let Err(e) = self.app.store.update(r.visit.id, |s| { s.end = Some(end); s.people = r.visit.people }) { self.problem(&*e) }
         let limit = self.app.settings.read().unwrap().storage_mb;
-        self.app.store.cleanup(limit, KEEP_FREE_MB)
+        self.app.store.cleanup(limit);
+    }
+
+    /// Logs a problem, but not five times a second.
+    fn problem(&mut self, e: &dyn std::error::Error) {
+        if self.last_problem.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return }
+        self.last_problem = Some(Instant::now());
+        eprintln!("can't store the visit: {e}");
     }
 }
 
-/// Sends what has been collected, although nothing follows directly.
-fn end_chunk(chunk: &mut Vec<Arc<Frame>>, send: &mut impl FnMut(Vec<Arc<Frame>>, Instant) -> Result<()>) -> Result<()> {
-    let Some(last) = chunk.last().map(|f| f.at) else { return Ok(()) };
-    send(std::mem::take(chunk), last + Duration::from_millis(67))
+/// How much more a visit's clip can hold. Pauses don't refill it.
+#[derive(Default)]
+struct Budget { frames: usize, ticks: u64 }
+
+impl Budget {
+    fn new(seconds: u32) -> Self { Self { frames: seconds as usize * 15, ticks: u64::from(seconds) * TIMESCALE } }
+
+    /// Takes as many of these frames as fit. The first that doesn't ends the clip.
+    fn take(&mut self, durations: &[u32]) -> usize {
+        for (i, d) in durations.iter().enumerate() {
+            let Some(left) = self.ticks.checked_sub(u64::from(*d)).filter(|_| self.frames > 0) else {
+                *self = Self::default();
+                return i;
+            };
+            (self.frames, self.ticks) = (self.frames - 1, left);
+        }
+        durations.len()
+    }
+
+    fn is_empty(&self) -> bool { self.frames == 0 || self.ticks == 0 }
 }
 
-/// Keeps the last seconds in memory and turns visits into chunks.
-fn record(app: &App, rx: &mpsc::Receiver<Record>, chunks: &mpsc::Sender<ChunkJob>, write: &mpsc::Sender<Write>, last_seen: &AtomicI64, waiting: &AtomicUsize) -> Result<()> {
-    let mut before: VecDeque<Arc<Frame>> = VecDeque::new();
-    let mut chunk: Vec<Arc<Frame>> = vec![];
-    let mut recording = false;
-    let mut period = 0;
-    let mut frames_left = 0usize;
-    let mut dropped = 0;
-    let mut send = |frames: Vec<Arc<Frame>>, end: Instant| -> Result<()> {
+/// Hands chunks to the encoders and, in the same order, to the clip writer.
+struct Chunks<'a> {
+    encoders: &'a mpsc::Sender<ChunkJob>,
+    writer: &'a mpsc::Sender<Write>,
+    waiting: &'a AtomicUsize,
+    budget: Budget,
+    dropped: usize,
+}
+
+impl Chunks<'_> {
+    /// `end`: when the last frame stops being shown.
+    fn send(&mut self, mut frames: Vec<Arc<Frame>>, end: Instant) -> Result<()> {
         if frames.is_empty() { return Ok(()) }
-        if waiting.load(Relaxed) >= MAX_WAITING {
-            dropped += 1;
-            eprintln!("encoders too slow: dropped {dropped} chunks so far");
+        if self.waiting.load(Relaxed) >= MAX_WAITING {
+            self.dropped += 1;
+            eprintln!("encoders too slow: dropped {} chunks so far", self.dropped);
             return Ok(());
         }
-        waiting.fetch_add(1, Relaxed);
+        let times: Vec<Instant> = frames.iter().map(|f| f.at).collect();
+        let mut durations = durations(&times, end);
+        let fit = self.budget.take(&durations);
+        frames.truncate(fit);
+        durations.truncate(fit);
+        if fit == 0 { return Ok(()) }
+        self.waiting.fetch_add(1, Relaxed);
         let (reply, encoded) = mpsc::channel();
-        chunks.send(ChunkJob { frames, end, reply })?;
-        write.send(Write::Chunk(encoded)).map_err(|_| "clip writer is gone")?;
+        self.encoders.send(ChunkJob { frames, durations, reply })?;
+        self.writer.send(Write::Chunk(encoded)).map_err(|_| "clip writer is gone")?;
         Ok(())
-    };
+    }
+
+    /// Sends what has been collected, although nothing follows directly.
+    fn end(&mut self, chunk: &mut Vec<Arc<Frame>>) -> Result<()> {
+        let Some(last) = chunk.last().map(|f| f.at) else { return Ok(()) };
+        self.send(std::mem::take(chunk), last + Duration::from_millis(66))
+    }
+}
+
+/// Keeps the last seconds in memory and turns visits into chunks. `stopped`:
+/// the visit whose clip can't go on.
+fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJob>, writer: &mpsc::Sender<Write>, last_seen: &AtomicI64, waiting: &AtomicUsize, stopped: &AtomicI64) -> Result<()> {
+    let mut before: VecDeque<Arc<Frame>> = VecDeque::new();
+    let mut chunk: Vec<Arc<Frame>> = vec![];
+    // the visit being recorded
+    let mut visit = None;
+    let mut period = 0;
+    let mut chunks = Chunks { encoders, writer, waiting, budget: Budget::default(), dropped: 0 };
     for msg in rx {
         match msg {
             Record::Frame(f) => {
                 if f.period != period {
                     // what is in the chunk was still allowed; the seconds before weren't used
-                    end_chunk(&mut chunk, &mut send)?;
+                    chunks.end(&mut chunk)?;
                     before.clear();
-                    recording = false;
+                    visit = None;
                     period = f.period;
                 }
                 if !allowed(period) { continue }
-                let active = recording && frames_left > 0 && now_ms() - last_seen.load(Relaxed) < PAUSE_AFTER_MS;
+                let active = visit.is_some_and(|v| v != stopped.load(Relaxed)) && !chunks.budget.is_empty()
+                    && now_ms() - last_seen.load(Relaxed) < PAUSE_AFTER_MS;
                 if active {
                     // after a pause this first adds the seconds before the person came back
                     chunk.extend(before.drain(..));
@@ -395,39 +456,37 @@ fn record(app: &App, rx: &mpsc::Receiver<Record>, chunks: &mpsc::Sender<ChunkJob
                     while chunk.len() > CHUNK {
                         let rest = chunk.split_off(CHUNK);
                         let full = std::mem::replace(&mut chunk, rest);
-                        frames_left = frames_left.saturating_sub(full.len());
-                        send(full, chunk[0].at)?;
+                        chunks.send(full, chunk[0].at)?;
                     }
                 } else {
-                    if !chunk.is_empty() { send(std::mem::take(&mut chunk), f.at)? }
+                    if !chunk.is_empty() { chunks.send(std::mem::take(&mut chunk), f.at)? }
                     before.push_back(f);
                     if before.len() > BEFORE { before.pop_front(); }
                 }
             }
             Record::Start(id, from) => {
-                write.send(Write::Open(id)).map_err(|_| "clip writer is gone")?;
+                writer.send(Write::Open(id)).map_err(|_| "clip writer is gone")?;
                 // recording may have paused since this visit started
-                recording = from == period;
+                visit = (from == period).then_some(id);
                 let (max_clip, daily_mb) = { let s = app.settings.read().unwrap(); (s.max_clip, s.daily_mb) };
-                frames_left = frames_allowed(max_clip, daily_mb, app.store.clip_bytes(id - 24 * 3600 * 1000));
-                if frames_left == 0 { eprintln!("visit {id}: no clip, the daily limit is reached") }
+                chunks.budget = if worth_a_clip(daily_mb, app.store.usage.recent(now_ms())) { Budget::new(max_clip) } else {
+                    eprintln!("visit {id}: no clip, the daily limit is reached");
+                    Budget::default()
+                };
             }
             Record::Stop => {
-                end_chunk(&mut chunk, &mut send)?;
-                write.send(Write::Close).map_err(|_| "clip writer is gone")?;
-                recording = false;
+                chunks.end(&mut chunk)?;
+                writer.send(Write::Close).map_err(|_| "clip writer is gone")?;
+                visit = None;
             }
         }
     }
     Ok(())
 }
 
-/// Length of the next clip in frames, given the bytes already written today.
-fn frames_allowed(max_clip: u32, daily_mb: u32, written: u64) -> usize {
-    let left = (u64::from(daily_mb) << 20).saturating_sub(written);
-    let frames = (left / (u64::from(BITRATE) / 8 / 15)).min(u64::from(max_clip) * 15) as usize;
-    // not worth a clip of a second or two
-    if frames < 5 * 15 { 0 } else { frames }
+/// Whether the daily limit leaves more than a second or two of video.
+fn worth_a_clip(daily_mb: u32, written: u64) -> bool {
+    (u64::from(daily_mb) << 20).saturating_sub(written) >= u64::from(BITRATE) / 8 * 5
 }
 
 fn encoder() -> Result<Encoder> {
@@ -453,11 +512,10 @@ fn durations(at: &[Instant], end: Instant) -> Vec<u32> {
 }
 
 fn encode_chunk(enc: &mut Encoder, planar: &mut [u8], job: &mut ChunkJob) -> Encoded {
-    let times: Vec<Instant> = job.frames.iter().map(|f| f.at).collect();
     let mut sets = None;
     let mut samples = Vec::with_capacity(job.frames.len());
     enc.force_intra_frame();
-    for (frame, duration) in job.frames.drain(..).zip(durations(&times, job.end)) {
+    for (frame, duration) in job.frames.drain(..).zip(job.durations.drain(..)) {
         yuyv_to_planar_420(&frame.data, WIDTH, HEIGHT, planar);
         drop(frame); // frees memory early
         let (y, uv) = planar.split_at(WIDTH * HEIGHT);
@@ -480,26 +538,47 @@ fn encode(jobs: &Mutex<mpsc::Receiver<ChunkJob>>, waiting: &AtomicUsize) -> Resu
     }
 }
 
-fn write_clips(app: &App, rx: &mpsc::Receiver<Write>) -> Result<()> {
-    let mut clip: Option<(i64, Mp4Writer)> = None;
-    let mut mailed = false;
+struct Clip { id: i64, writer: Mp4Writer, stopped: bool, mailed: bool }
+
+/// Writes a chunk if the daily limit and the free space allow it.
+fn write_chunk(app: &App, w: &mut Mp4Writer, samples: &[Sample], sets: &(Vec<u8>, Vec<u8>)) -> Result<()> {
+    let part = w.prepare(samples, sets)?;
+    let now = now_ms();
+    let limit = u64::from(app.settings.read().unwrap().daily_mb) << 20;
+    if app.store.usage.recent(now) + part.size() > limit { return Err("the daily limit is reached".into()) }
+    if !app.store.room_for(part.size() + SPARE) { return Err("there isn't enough free space".into()) }
+    app.store.usage.add(now, part.size())?;
+    w.append(part)
+}
+
+/// A clip that can't go on keeps what it has; the next visit tries again.
+fn write_clips(app: &App, rx: &mpsc::Receiver<Write>, stopped: &AtomicI64) -> Result<()> {
+    let mut clip: Option<Clip> = None;
+    let ready = |id| if let Err(e) = app.mail.clip_ready(id) { eprintln!("can't queue the clip of visit {id}: {e}") };
     for msg in rx {
         match msg {
             Write::Open(id) => {
-                clip = Some((id, Mp4Writer::create(&app.store.path(id).join("clip.mp4"), WIDTH as u16, HEIGHT as u16)?));
-                mailed = false;
+                let writer = Mp4Writer::new(&app.store.path(id).join("clip.mp4"), WIDTH as u16, HEIGHT as u16);
+                clip = Some(Clip { id, writer, stopped: false, mailed: false });
             }
             Write::Chunk(encoded) => {
                 let (samples, sets) = encoded.recv()??;
-                if let Some((id, w)) = &mut clip {
-                    w.write_chunk(&samples, &sets)?;
-                    if !mailed && w.seconds() >= CLIP_SECONDS { mailed = true; app.mail.clip_ready(*id)? }
+                let Some(c) = clip.as_mut().filter(|c| !c.stopped) else { continue };
+                if let Err(e) = write_chunk(app, &mut c.writer, &samples, &sets) {
+                    eprintln!("the clip of visit {} ends early: {e}", c.id);
+                    c.stopped = true;
+                    stopped.store(c.id, Relaxed);
                 }
+                if !c.mailed && c.writer.seconds() >= CLIP_SECONDS { c.mailed = true; ready(c.id) }
             }
-            Write::Close => if let Some((id, w)) = clip.take() {
-                let seconds = w.finish()?;
-                app.store.update(id, |v| v.clip_seconds = (seconds > 0.0).then_some(seconds))?;
-                if !mailed { app.mail.clip_ready(id)? }
+            Write::Close => if let Some(Clip { id, writer, mailed, .. }) = clip.take() {
+                let seconds = writer.seconds();
+                if let Err(e) = writer.finish() { eprintln!("can't finish the clip of visit {id}: {e}") }
+                // if this can't be saved, the next start does it
+                if let Err(e) = app.store.update(id, |v| { v.clip_seconds = (seconds > 0.0).then_some(seconds); v.saving = false }) {
+                    eprintln!("can't save visit {id}: {e}");
+                }
+                if !mailed && seconds > 0.0 { ready(id) }
             }
         }
     }
@@ -522,10 +601,12 @@ mod tests {
         let mut encs = [encoder().unwrap(), encoder().unwrap()];
         let mut planar = vec![0; WIDTH * HEIGHT * 3 / 2];
         let path = crate::test_dir().join("clip-test.mp4");
-        let mut w = Mp4Writer::create(&path, WIDTH as u16, HEIGHT as u16).unwrap();
+        let mut w = Mp4Writer::new(&path, WIDTH as u16, HEIGHT as u16);
         for (i, range) in [0..30, 30..60, 60..61, 61..90].into_iter().enumerate() {
             let end = start + Duration::from_millis(range.end as u64 * 67);
-            let mut job = ChunkJob { frames: range.map(frame).collect(), end, reply: mpsc::channel().0 };
+            let frames: Vec<_> = range.map(frame).collect();
+            let durations = durations(&frames.iter().map(|f| f.at).collect::<Vec<_>>(), end);
+            let mut job = ChunkJob { frames, durations, reply: mpsc::channel().0 };
             let (samples, sets) = encode_chunk(&mut encs[i % 2], &mut planar, &mut job).unwrap();
             w.write_chunk(&samples, &sets).unwrap();
         }
@@ -551,7 +632,7 @@ mod tests {
         let (write_tx, writes) = mpsc::channel();
         for m in messages { tx.send(m).unwrap() }
         drop(tx);
-        record(app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(now_ms()), &AtomicUsize::new(0)).unwrap();
+        record(app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(now_ms()), &AtomicUsize::new(0), &AtomicI64::new(0)).unwrap();
         drop((chunk_tx, write_tx));
         (chunks.iter().map(|c| c.frames.iter().map(|f| f.data[0]).collect()).collect(), writes.iter().filter(|w| matches!(w, Write::Open(_))).count())
     }
@@ -664,7 +745,7 @@ mod tests {
         let app = app("delete-test");
         app.mail.save(crate::mail::Config { enabled: true, gap: 0, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), ..Default::default() }).unwrap();
         for id in [1000, 2000] {
-            app.store.add(Visit { id, end: Some(id), people: 1, clip_seconds: None }).unwrap();
+            app.store.add(Visit { id, end: Some(id), people: 1, clip_seconds: None, saving: false }).unwrap();
             app.mail.arrived(id).unwrap();
             app.mail.clip_ready(id).unwrap();
             app.mail.more(id, id + 9, 2, &[0; 2 << 20]).unwrap();
@@ -674,7 +755,7 @@ mod tests {
         assert!(app.store.delete(1000).unwrap());
         assert_eq!(waiting(), 3);
         // too little space
-        app.store.cleanup(1, 0).unwrap();
+        app.store.cleanup(1);
         assert_eq!(waiting(), 0);
         assert!(!app.store.path(1000).exists() && !app.store.path(2000).exists());
     }
@@ -702,13 +783,117 @@ mod tests {
         assert!(std::fs::read(&path).unwrap() == pictures[1]);
     }
 
+    /// Lengths in ticks of the chunks that a visit with these frames gets.
+    fn clip_ticks(app: &App, seconds: u32, frames: Vec<(u64, bool)>) -> Vec<Vec<u32>> {
+        app.settings.write().unwrap().max_clip = seconds;
+        let (tx, rx) = mpsc::channel();
+        let (chunk_tx, chunks) = mpsc::channel();
+        let (write_tx, _writes) = mpsc::channel();
+        let (start, seen) = (Instant::now(), AtomicI64::new(now_ms()));
+        let waiting = AtomicUsize::new(0);
+        thread::scope(|s| {
+            let (seen, waiting) = (&seen, &waiting);
+            s.spawn(move || record(app, &rx, &chunk_tx, &write_tx, seen, waiting, &AtomicI64::new(0)).unwrap());
+            // in place of the encoders
+            let encoded = s.spawn(move || chunks.iter().map(|c| {
+                waiting.fetch_sub(1, Relaxed);
+                assert_eq!(c.frames.len(), c.durations.len());
+                c.durations
+            }).collect());
+            let mut there = true;
+            for (i, (ms, person)) in frames.into_iter().enumerate() {
+                if i == BEFORE { tx.send(Record::Start(now_ms(), 1)).unwrap() }
+                if person != there {
+                    // let the recorder catch up before this changes
+                    thread::sleep(Duration::from_millis(50));
+                    seen.store(if person { now_ms() } else { 0 }, Relaxed);
+                    there = person;
+                }
+                tx.send(Record::Frame(Arc::new(Frame { data: vec![], at: start + Duration::from_millis(ms), period: 1 }))).unwrap();
+            }
+            tx.send(Record::Stop).unwrap();
+            drop(tx);
+            encoded.join().unwrap()
+        })
+    }
+
     #[test]
-    fn daily_limit() {
-        assert_eq!(frames_allowed(60, 500, 0), 900);
-        // 10 MB left are about 42 s
-        assert_eq!(frames_allowed(60, 500, 490 << 20) / 15, 41);
-        assert_eq!(frames_allowed(60, 500, 499 << 20), 0);
-        assert_eq!(frames_allowed(60, 500, 900 << 20), 0);
+    fn clips_are_never_too_long() {
+        let app = app("length-test");
+        let steady = |every: u64| (0..400).map(|i| (i * every, true)).collect::<Vec<_>>();
+        let uneven: Vec<_> = (0..600).map(|i| (i * 66 + i % 3 * 20, true)).collect();
+        // nobody in view for a while, several times
+        let pauses: Vec<_> = (0..900).map(|i| (i * 66, i / 70 % 2 == 0)).collect();
+        for (seconds, most) in [(10, 150), (11, 165)] {
+            for frames in [steady(66), steady(70), steady(30), uneven.clone(), pauses.clone()] {
+                let chunks = clip_ticks(&app, seconds, frames);
+                let (n, ticks) = (chunks.iter().map(Vec::len).sum::<usize>(), chunks.iter().flatten().map(|d| u64::from(*d)).sum::<u64>());
+                assert!(n <= most && ticks <= u64::from(seconds) * TIMESCALE, "{n} frames, {ticks} ticks");
+                assert!(n > most * 3 / 4, "{n} frames");
+            }
+            assert_eq!(clip_ticks(&app, seconds, steady(66)).iter().map(Vec::len).sum::<usize>(), most);
+        }
+    }
+
+    #[test]
+    fn storage_limits_end_the_clip_and_nothing_else() {
+        use std::sync::atomic::AtomicU64;
+        const UNKNOWN: u64 = u64::MAX;
+        let mut app = app("full-test");
+        let free = Arc::new(AtomicU64::new(1 << 40));
+        let f = free.clone();
+        app.store = Store::with_free(&app.data.join("visits"), Box::new(move |_| match f.load(Relaxed) {
+            UNKNOWN => Err(std::io::Error::other("no reading")),
+            n => Ok(n),
+        })).unwrap();
+        let sets = (vec![0x67, 66, 0, 31], vec![0x68, 1]);
+        // one second and 400 kB
+        let chunk = || {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok((vec![Sample { data: vec![7; 400_000], key: true, duration: 90_000 }], sets.clone()))).unwrap();
+            Write::Chunk(rx)
+        };
+        let stopped = AtomicI64::new(0);
+        // the free space before each chunk; returns the clip's length
+        let clip = |id: i64, space: &[u64]| {
+            app.store.add(Visit { id, end: None, people: 1, clip_seconds: None, saving: true }).unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::scope(|s| {
+                let (app, stopped) = (&app, &stopped);
+                s.spawn(move || write_clips(app, &rx, stopped).unwrap());
+                tx.send(Write::Open(id)).unwrap();
+                for n in space { free.store(*n, Relaxed); tx.send(chunk()).unwrap(); thread::sleep(Duration::from_millis(30)) }
+                tx.send(Write::Close).unwrap();
+                drop(tx);
+            });
+            app.store.update(id, |v| v.end = Some(id)).unwrap();
+            let v = app.store.list().into_iter().find(|v| v.id == id).unwrap();
+            assert!(!v.saving);
+            let path = app.store.path(id).join("clip.mp4");
+            assert_eq!(v.clip_seconds.is_some(), path.exists());
+            if path.exists() { assert_eq!(crate::mp4::repair(&path).unwrap(), v.clip_seconds) }
+            v.clip_seconds
+        };
+        let (much, full) = (1 << 40, 300 << 20);
+        assert_eq!(clip(1, &[much, much, UNKNOWN, much]), Some(2.0));
+        assert_eq!(stopped.load(Relaxed), 1);
+        assert_eq!(app.store.list().len(), 1);
+        assert_eq!(clip(2, &[much, full, much]), Some(1.0));
+        assert_eq!(app.store.list().len(), 1, "the older visit made room");
+        assert_eq!(clip(3, &[UNKNOWN]), None);
+        assert_eq!(clip(4, &[much; 3]), Some(3.0));
+        // six chunks so far; 1 MB a day has room for none, 3 MB for one more
+        for (daily, seconds) in [(0, None), (1, None), (3, Some(1.0))] {
+            app.settings.write().unwrap().daily_mb = daily;
+            assert_eq!(clip(10 + i64::from(daily), &[much; 3]), seconds);
+        }
+        assert!(app.store.usage.recent(now_ms()) <= 3 << 20);
+    }
+
+    #[test]
+    fn small_remainders_are_not_worth_a_clip() {
+        assert!(worth_a_clip(500, 0) && worth_a_clip(500, 490 << 20));
+        assert!(!worth_a_clip(500, 499 << 20) && !worth_a_clip(500, 900 << 20) && !worth_a_clip(0, 0));
     }
 
     #[test]

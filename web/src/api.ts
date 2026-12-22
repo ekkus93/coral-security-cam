@@ -1,9 +1,9 @@
 export type Person = { score: number; bbox: [number, number, number, number]; ignored: boolean }
 export type Status = {
   occupied: boolean; since: number; people: Person[]; recording: boolean; armed: boolean; starts: number | null; paused: boolean
-  temperature: number; free_mb: number
+  temperature: number; free_mb: number | null
 }
-export type Visit = { id: number; end: number | null; people: number; clip_seconds: number | null }
+export type Visit = { id: number; end: number | null; people: number; clip_seconds: number | null; saving: boolean }
 export type Zone = { x: number; y: number; w: number; h: number }
 /** Minutes since midnight. `to` before `from` ends the next day. */
 export type Hours = { on: boolean; from: number; to: number }
