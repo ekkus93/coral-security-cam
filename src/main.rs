@@ -75,7 +75,15 @@ fn start() -> Result<()> {
     }
 }
 
+/// Gives the memory of pictures back at once. Otherwise the C library soon
+/// keeps it, and small blocks in between stop it from ever shrinking.
+fn return_memory() {
+    // SAFETY: only changes a setting, before other threads exist.
+    if unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10) } != 1 { eprintln!("warning: can't set how memory is returned") }
+}
+
 fn run(data: PathBuf, tflite: String, model: String, listen: SocketAddr, camera: String) -> Result<()> {
+    return_memory();
     wait_for_clock();
     let tls = tls(&data)?;
     let settings = Settings::load(&data.join("settings.json"))?;
