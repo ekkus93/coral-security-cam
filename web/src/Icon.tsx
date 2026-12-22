@@ -1,3 +1,8 @@
+import back from '@material-symbols/svg-400/rounded/arrow_back.svg?raw'
+import find from '@material-symbols/svg-400/rounded/person_search.svg?raw'
+import key from '@material-symbols/svg-400/rounded/key.svg?raw'
+import mail from '@material-symbols/svg-400/rounded/mail.svg?raw'
+import more from '@material-symbols/svg-400/rounded/chevron_right.svg?raw'
 import auto from '@material-symbols/svg-400/rounded/brightness_auto.svg?raw'
 import check from '@material-symbols/svg-400/rounded/check.svg?raw'
 import close from '@material-symbols/svg-400/rounded/close.svg?raw'
@@ -15,7 +20,7 @@ import settings from '@material-symbols/svg-400/rounded/tune.svg?raw'
 import setup from '@material-symbols/svg-400/rounded/add_home_work.svg?raw'
 import watch from '@material-symbols/svg-400/rounded/videocam.svg?raw'
 
-const icons = { auto, check, close, dark, delete: del, disk, download, heat, light, logout, offline, pause, schedule, settings, setup, watch }
+const icons = { auto, back, find, key, mail, more, check, close, dark, delete: del, disk, download, heat, light, logout, offline, pause, schedule, settings, setup, watch }
 export type IconName = keyof typeof icons
 
 /** Material Symbols, part of the page so that nothing is loaded from elsewhere. */

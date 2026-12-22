@@ -27,7 +27,6 @@ export function PasswordSettings() {
       } catch (e) { setNote({ text: message(e), bad: true }) }
       setBusy(false)
     }}>
-      <h2>Password</h2>
       <div className="group">
         <div className="row tall">
           {/* tells password managers which login this is */}

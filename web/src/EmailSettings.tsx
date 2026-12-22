@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Row, Switch } from './controls'
 import { api, clock, day, message, timezone, type Email, type EmailConfig } from './api'
 
-export function EmailSettings() {
+export function EmailSettings({ describe }: { describe: (text: string) => void }) {
   const [email, setEmail] = useState<Email>()
   const [c, setC] = useState<EmailConfig>()
   const [to, setTo] = useState('')
@@ -14,6 +14,8 @@ export function EmailSettings() {
     setEmail(e); setC(e.config); setTo(e.config.to.join(', ')); setPassword(''); setChanged(false)
   }
   useEffect(() => { api<Email>('GET', 'email').then(show, e => setNote({ text: message(e), bad: true })) }, [])
+  const about = changed ? 'Not saved yet' : email ? (email.status.error ? 'Last alert failed' : email.config.enabled ? 'On' : 'Off') : ''
+  useEffect(() => describe(about), [describe, about])
   if (!c || !email) return note ? <p className="error">{note.text}</p> : null
   const set = (change: Partial<EmailConfig>) => { setC({ ...c, ...change }); edited() }
   const edited = () => { setChanged(true); setNote(undefined) }
@@ -32,7 +34,6 @@ export function EmailSettings() {
         return 'Saved'
       })
     }}>
-      <h2>Email alerts</h2>
       <div className="group">
         <Row label="Email me when someone arrives" help="Only while visits are being recorded.">
           <Switch checked={c.enabled} change={enabled => set({ enabled })} />
@@ -68,7 +69,7 @@ export function EmailSettings() {
         {email.waiting > 0 && `Waiting to be sent: ${email.waiting}.`}
       </p>}
       <div className="actions">
-        <button className="primary" disabled={busy}>Save email alerts</button>
+        <button className="primary" disabled={busy}>Save</button>
         <button type="button" disabled={busy || changed || !email.has_password}
           onClick={() => run(async () => { await api('POST', 'email/test'); return 'Test email sent' })}>Send test email</button>
         <p role="status" className={note?.bad ? 'error' : ''}>{busy ? 'One moment…' : note?.text}</p>

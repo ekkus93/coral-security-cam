@@ -2,8 +2,6 @@ import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ApiError, api, message, onLoggedOut, type Status } from './api'
 import { Live } from './Live'
-import { EmailSettings } from './EmailSettings'
-import { PasswordSettings } from './Password'
 import { SetupPage } from './Setup'
 import { SettingsPage } from './Settings'
 import { Icon, Mark, type IconName } from './Icon'
@@ -43,8 +41,21 @@ function Login({ done }: { done: () => void }) {
   )
 }
 
+/** The open page is kept in the address, so that Back and reloading work. */
+const visit = (address: string) => { location.hash = address }
+function useAddress() {
+  const read = () => (/^#(settings|setup)\b/.test(location.hash) ? location.hash.slice(1) : 'watch')
+  const [address, setAddress] = useState(read)
+  useEffect(() => {
+    const changed = () => { setAddress(read()); scrollTo(0, 0) }
+    addEventListener('hashchange', changed)
+    return () => removeEventListener('hashchange', changed)
+  }, [])
+  return address
+}
+
 function Camera() {
-  const [page, setPage] = useState<'watch' | 'settings' | 'setup'>('watch')
+  const [page, section = ''] = useAddress().split('/')
   const [status, setStatus] = useState<Status>()
   const [connected, setConnected] = useState(true)
   useEffect(() => {
@@ -57,8 +68,8 @@ function Camera() {
     }
     return () => source.close()
   }, [])
-  const go = (to: typeof page, icon: IconName, label: string) => (
-    <button className="destination" aria-current={page === to ? 'page' : undefined} onClick={() => setPage(to)}>
+  const go = (to: string, icon: IconName, label: string) => (
+    <button className="destination" aria-current={page === to ? 'page' : undefined} onClick={() => visit(to)}>
       <span className="pill"><Icon name={icon} /></span>{label}
     </button>
   )
@@ -80,8 +91,8 @@ function Camera() {
       <main>
         {!connected && <p role="alert" className="notice"><Icon name="offline" />Connection to the camera lost. Trying again…</p>}
         {page === 'watch' ? <div className="watch"><Live status={status} connected={connected} /><Visits refresh={`${status?.recording}`} /></div>
-          : page === 'setup' ? <SetupPage status={status} finish={() => setPage('watch')} />
-          : <><h1>Settings</h1><SettingsPage /><EmailSettings /><PasswordSettings /></>}
+          : page === 'setup' ? <SetupPage status={status} finish={() => visit('watch')} />
+          : <SettingsPage section={section} open={s => visit(s ? `settings/${s}` : 'settings')} />}
       </main>
     </div>
   )

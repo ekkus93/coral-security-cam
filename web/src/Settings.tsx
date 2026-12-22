@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from 'react'
 import { api, message, timezone, type Settings, type Zone } from './api'
 import { Row, Sureness, Switch } from './controls'
-import { Icon } from './Icon'
+import { EmailSettings } from './EmailSettings'
+import { Icon, type IconName } from './Icon'
+import { PasswordSettings } from './Password'
 import { LivePicture } from './Live'
 import { ScheduleSettings } from './Schedule'
 
@@ -46,11 +48,46 @@ export function Zones({ zones, change }: { zones: Zone[]; change: (z: Zone[]) =>
   )
 }
 
-export function SettingsPage() {
+type Section = 'recording' | 'storage' | 'people' | 'email' | 'password'
+/** What each section saves, so that saving one leaves unsaved changes in the others alone. */
+const FIELDS = {
+  recording: ['armed', 'schedule', 'empty_after', 'max_clip'],
+  storage: ['daily_mb', 'storage_mb'],
+  people: ['threshold', 'ignore'],
+} as const satisfies Partial<Record<Section, readonly (keyof Settings)[]>>
+type Saved = keyof typeof FIELDS
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+const wideScreen = matchMedia('(min-width: 60rem)')
+const useWide = () => useSyncExternalStore(f => {
+  wideScreen.addEventListener('change', f)
+  return () => wideScreen.removeEventListener('change', f)
+}, () => wideScreen.matches)
+
+/** A list of sections with the open one beside it, or one at a time on small screens. */
+export function SettingsPage({ section, open }: { section: string; open: (section: string) => void }) {
+  const wide = useWide()
+  const [saved, setSaved] = useState<Settings>()
   const [s, setS] = useState<Settings>()
   const [note, setNote] = useState<{ text: string; bad?: boolean }>()
-  useEffect(() => { api<Settings>('GET', 'settings').then(setS, e => setNote({ text: message(e), bad: true })) }, [])
-  if (!s) return <p role="status">{note?.text ?? 'Loading…'}</p>
+  const [email, setEmail] = useState('')
+  const heading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => { api<Settings>('GET', 'settings').then(v => { setSaved(v); setS(v) }, e => setNote({ text: message(e), bad: true })) }, [])
+  useEffect(() => { setNote(undefined); if (section) heading.current?.focus() }, [section])
+  if (!s || !saved) return <><h1>Settings</h1><p role="status">{note?.text ?? 'Loading…'}</p></>
+
+  const unsaved = (id: Saved) => FIELDS[id].some(f => !same(s[f], saved[f]))
+  const about = (id: Saved, text: string) => (unsaved(id) ? 'Not saved yet' : text)
+  const areas = saved.ignore.length
+  const sections: { id: Section; icon: IconName; name: string; about: string }[] = [
+    { id: 'recording', icon: 'watch', name: 'Recording', about: about('recording', !saved.armed ? 'Off' : saved.schedule.enabled ? 'Only at certain hours' : 'Visits at any time') },
+    { id: 'storage', icon: 'disk', name: 'Storage', about: about('storage', `Up to ${saved.daily_mb} MB of video a day`) },
+    { id: 'people', icon: 'find', name: 'Finding people', about: about('people', `${Math.round(saved.threshold * 100)}% sure, ${areas || 'no'} ignored ${areas === 1 ? 'area' : 'areas'}`) },
+    { id: 'email', icon: 'mail', name: 'Email alerts', about: email },
+    { id: 'password', icon: 'key', name: 'Password', about: 'Change your login password' },
+  ]
+  const current = sections.find(x => x.id === section) ?? (wide ? sections[0] : undefined)
+
   const set = (change: Partial<Settings>) => { setS({ ...s, ...change }); setNote(undefined) }
   const number = (key: 'empty_after' | 'max_clip' | 'daily_mb' | 'storage_mb', label: string, unit: string, min: number, max: number, help?: string) => (
     <Row label={label} help={help}>
@@ -58,37 +95,66 @@ export function SettingsPage() {
         onChange={e => set({ [key]: e.target.valueAsNumber })} /> <span className="unit">{unit}</span>
     </Row>
   )
-  return (
+  const form = (id: Saved, rows: ReactNode) => (
     <form className="settings" onSubmit={async e => {
       e.preventDefault()
-      try { setS(await api<Settings>('PUT', 'settings', { ...s, schedule: { ...s.schedule, timezone } })); setNote({ text: 'Saved' }) } catch (e) { setNote({ text: message(e), bad: true }) }
+      const mine = Object.fromEntries(FIELDS[id].map(f => [f, s[f]])) as Partial<Settings>
+      if (mine.schedule) mine.schedule = { ...mine.schedule, timezone }
+      try {
+        const now = await api<Settings>('PUT', 'settings', { ...saved, ...mine })
+        setSaved(now)
+        setS(s => ({ ...s!, ...Object.fromEntries(FIELDS[id].map(f => [f, now[f]])) }))
+        setNote({ text: 'Saved' })
+      } catch (e) { setNote({ text: message(e), bad: true }) }
     }}>
-      <h2>Recording</h2>
-      <div className="group">
-        <Row label="Record visits" help="When off, the live view and room status still work.">
-          <Switch checked={s.armed} change={armed => set({ armed })} />
-        </Row>
-        {s.armed && <ScheduleSettings schedule={s.schedule} change={schedule => set({ schedule })} />}
-        {number('empty_after', 'A visit ends after nobody is seen for', 'seconds', 5, 3600)}
-        {number('max_clip', 'Longest clip per visit', 'seconds', 10, 3600, 'A clip takes about 15 MB per minute.')}
-      </div>
-      <h2>Storage</h2>
-      <div className="group">
-        {number('daily_mb', 'Most video to record in 24 hours', 'MB', 0, 100000, "Spares the camera's flash storage. After that, visits get a picture but no clip.")}
-        {number('storage_mb', 'Space for visits', 'MB', 100, 100000, 'When it is full, the oldest visits are deleted.')}
-      </div>
-      <h2>Finding people</h2>
-      <div className="group">
-        <Sureness value={s.threshold} change={threshold => set({ threshold })} />
-        <div className="row tall">
-          <div className="text"><span>Ignored areas</span><small>Drag on the picture to mark an area. Anyone whose middle is inside it is ignored, so keep areas small.</small></div>
-          <Zones zones={s.ignore} change={ignore => set({ ignore })} />
-        </div>
-      </div>
+      <div className="group">{rows}</div>
       <div className="actions">
-        <button className="primary">Save settings</button>
+        <button className="primary">Save</button>
         <p role="status" className={note?.bad ? 'error' : ''}>{note?.text}</p>
       </div>
     </form>
+  )
+  return (
+    <div className="sections">
+      {(wide || !current) && <div>
+        <h1>Settings</h1>
+        <nav aria-label="Settings" className="group">
+          {sections.map(x => (
+            <button key={x.id} aria-current={x === current ? 'page' : undefined} onClick={() => open(x.id)}>
+              <Icon name={x.icon} /><span className="text"><span>{x.name}</span><small>{x.about}</small></span>
+              {!wide && <Icon name="more" />}
+            </button>
+          ))}
+        </nav>
+      </div>}
+      <div hidden={!current}>
+        <div className="heading">
+          {!wide && <button className="round" aria-label="Back to settings" onClick={() => open('')}><Icon name="back" /></button>}
+          <h2 ref={heading} tabIndex={-1}>{current?.name}</h2>
+        </div>
+        {current?.id === 'recording' && form('recording', <>
+          <Row label="Record visits" help="When off, the live view and room status still work.">
+            <Switch checked={s.armed} change={armed => set({ armed })} />
+          </Row>
+          {s.armed && <ScheduleSettings schedule={s.schedule} change={schedule => set({ schedule })} />}
+          {number('empty_after', 'A visit ends after nobody is seen for', 'seconds', 5, 3600)}
+          {number('max_clip', 'Longest clip per visit', 'seconds', 10, 3600, 'A clip takes about 15 MB per minute.')}
+        </>)}
+        {current?.id === 'storage' && form('storage', <>
+          {number('daily_mb', 'Most video to record in 24 hours', 'MB', 0, 100000, "Spares the camera's flash storage. After that, visits get a picture but no clip.")}
+          {number('storage_mb', 'Space for visits', 'MB', 100, 100000, 'When it is full, the oldest visits are deleted.')}
+        </>)}
+        {current?.id === 'people' && form('people', <>
+          <Sureness value={s.threshold} change={threshold => set({ threshold })} />
+          <div className="row tall">
+            <div className="text"><span>Ignored areas</span><small>Drag on the picture to mark an area. Anyone whose middle is inside it is ignored, so keep areas small.</small></div>
+            <Zones zones={s.ignore} change={ignore => set({ ignore })} />
+          </div>
+        </>)}
+        {/* stays in place, to keep unsaved changes and to describe itself in the list */}
+        <div hidden={current?.id !== 'email'}><EmailSettings describe={setEmail} /></div>
+        {current?.id === 'password' && <PasswordSettings />}
+      </div>
+    </div>
   )
 }
