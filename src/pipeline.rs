@@ -9,7 +9,7 @@ use crate::{
     gate::{Gate, Period, Stamp, allowed},
     mail::{CLIP_SECONDS, Mail},
     mp4::{Mp4Writer, Sample, TIMESCALE, sample_from_annex_b},
-    settings::Settings,
+    settings::{Settings, write_atomic},
     setup::Setup,
     sysinfo::temperature,
     visits::{Change, Count, Crowd, Presence, Store, Visit, free_mb},
@@ -44,6 +44,8 @@ const MAX_WAITING: usize = 6;
 const PAUSE_AFTER_MS: i64 = 5000;
 const BITRATE: u32 = 2_000_000;
 const KEEP_FREE_MB: u64 = 300;
+/// A snapshot must be this much better to replace the last one, to spare the flash storage.
+const BETTER: f32 = 0.03;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Person { pub score: f32, pub bbox: [f32; 4], pub ignored: bool }
@@ -196,6 +198,12 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<
     watcher.finish()
 }
 
+/// Readers see the old or the new picture, never half of one. The visit goes
+/// on without it if that fails.
+fn save_picture(path: &std::path::Path, jpeg: &[u8]) {
+    if let Err(e) = write_atomic(path, jpeg) { eprintln!("can't save {}: {e}", path.display()) }
+}
+
 struct Running {
     visit: Visit,
     /// Score of the best snapshot so far.
@@ -308,14 +316,15 @@ impl<'a> Watcher<'a> {
         let Some(r) = &mut e.running else { return Ok(()) };
         let id = r.visit.id;
         // keep the clearest picture of the first ten seconds
-        if best > r.best && now - id < 10_000 {
+        if best > r.best + BETTER && now - id < 10_000 {
             r.best = best;
-            std::fs::write(app.store.path(id).join("snapshot.jpg"), self.enc.encode(&f.data, WIDTH, HEIGHT)?)?;
-            if r.reported { std::fs::write(app.store.path(id).join("alert.jpg"), with_boxes(&mut self.enc, f, &boxes)?)? }
+            let dir = app.store.path(id);
+            save_picture(&dir.join("snapshot.jpg"), &self.enc.encode(&f.data, WIDTH, HEIGHT)?);
+            if r.reported { save_picture(&dir.join("alert.jpg"), &with_boxes(&mut self.enc, f, &boxes)?) }
         }
         if let Some(people) = r.crowd.update(now, steady_count) && app.mail.wants_more() {
             let (frame, boxes) = e.complete.as_ref().map_or((f, &boxes), |(f, b)| (f, b));
-            app.mail.more(now, people, &with_boxes(&mut self.enc, frame, boxes)?)?;
+            app.mail.more(id, now, people, &with_boxes(&mut self.enc, frame, boxes)?)?;
         }
         let more = steady_count > r.visit.people;
         r.visit.people = r.visit.people.max(steady_count);
@@ -648,6 +657,49 @@ mod tests {
             let picture = turbojpeg::decompress(&std::fs::read(app.store.path(v).join("snapshot.jpg")).unwrap(), turbojpeg::PixelFormat::GRAY).unwrap();
             assert!(picture.pixels.iter().all(|p| p.abs_diff(level) < 4));
         }
+    }
+
+    #[test]
+    fn deleting_a_visit_cancels_its_emails() {
+        let app = app("delete-test");
+        app.mail.save(crate::mail::Config { enabled: true, gap: 0, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), ..Default::default() }).unwrap();
+        for id in [1000, 2000] {
+            app.store.add(Visit { id, end: Some(id), people: 1, clip_seconds: None }).unwrap();
+            app.mail.arrived(id).unwrap();
+            app.mail.clip_ready(id).unwrap();
+            app.mail.more(id, id + 9, 2, &[0; 2 << 20]).unwrap();
+        }
+        let waiting = || app.mail.view()["waiting"].as_u64().unwrap();
+        assert_eq!(waiting(), 6);
+        assert!(app.store.delete(1000).unwrap());
+        assert_eq!(waiting(), 3);
+        // too little space
+        app.store.cleanup(1, 0).unwrap();
+        assert_eq!(waiting(), 0);
+        assert!(!app.store.path(1000).exists() && !app.store.path(2000).exists());
+    }
+
+    #[test]
+    fn pictures_are_replaced_whole() {
+        let dir = crate::test_dir().join("picture-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snapshot.jpg");
+        let picture = |level: u8| JpegEncoder::new(85, Chroma::Half).unwrap().encode(&[level, 128].repeat(WIDTH * HEIGHT), WIDTH, HEIGHT).unwrap();
+        let pictures = [picture(40), picture(200)];
+        save_picture(&path, &pictures[0]);
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| while !done.load(Relaxed) { assert!(pictures.contains(&std::fs::read(&path).unwrap())) });
+            }
+            for i in 0..100 { save_picture(&path, &pictures[i % 2]) }
+            done.store(true, Relaxed);
+        });
+        // a directory in the way makes writing fail
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        save_picture(&path, &pictures[0]);
+        assert!(std::fs::read(&path).unwrap() == pictures[1]);
     }
 
     #[test]

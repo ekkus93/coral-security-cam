@@ -67,7 +67,15 @@ impl Store {
         let mut visits = vec![];
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
-            let Ok(data) = fs::read(path.join("visit.json")) else { continue };
+            let data = match fs::read(path.join("visit.json")) {
+                Ok(data) => data,
+                // deleting was interrupted, see `delete`
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.file_name().is_some_and(|n| n.to_string_lossy().parse::<i64>().is_ok()) => {
+                    fs::remove_dir_all(&path)?;
+                    continue;
+                }
+                Err(_) => continue,
+            };
             let Ok(mut v) = serde_json::from_slice::<Visit>(&data) else {
                 eprintln!("ignoring damaged {}", path.display());
                 continue;
@@ -119,8 +127,11 @@ impl Store {
     pub fn delete(&self, id: i64) -> Result<bool> {
         let mut all = self.visits.lock().unwrap();
         let Some(i) = all.iter().position(|v| v.id == id && v.end.is_some()) else { return Ok(false) };
-        fs::remove_dir_all(self.path(id))?;
+        // first, as a visit without this file no longer exists for emails and
+        // after a restart
+        fs::remove_file(self.path(id).join("visit.json"))?;
         all.remove(i);
+        fs::remove_dir_all(self.path(id))?;
         Ok(true)
     }
 
@@ -281,6 +292,13 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         assert!(store.list()[0].end.is_some());
         assert!(store.delete(3).unwrap() && !store.path(3).exists());
+        // an interrupted deletion is completed
+        store.add(Visit { id: 4, end: Some(5), people: 1, clip_seconds: None }).unwrap();
+        fs::write(store.path(4).join("more-4.jpg"), b"picture").unwrap();
+        fs::remove_file(store.path(4).join("visit.json")).unwrap();
+        fs::create_dir(dir.join("other")).unwrap();
+        let store = Store::open(&dir).unwrap();
+        assert!(store.list().is_empty() && !store.path(4).exists() && dir.join("other").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
