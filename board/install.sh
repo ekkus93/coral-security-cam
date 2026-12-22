@@ -38,20 +38,28 @@ fi
 systemctl enable "${units[@]}"
 systemctl restart "${units[@]}"
 
-echo "Waiting for the camera to start..."
-for _ in $(seq 60); do
+restarts() { systemctl show -p NRestarts --value coral-security-cam; }
+before="$(restarts)"
+# still running, and the service manager hasn't had to start it again
+healthy() { systemctl is-active -q coral-security-cam && [ "$(restarts)" = "$before" ]; }
+
+# the program gives the clock 120 s before it listens (wait_for_clock); the rest is for starting up
+limit=240
+echo "Waiting for the camera to start. It first waits for the clock to be set, which takes two minutes without internet."
+problem="didn't answer within $limit seconds"
+for ((waited = 1; waited <= limit; waited++)); do
+  healthy || { problem="stopped while starting"; break; }
   if (exec 3<>/dev/tcp/127.0.0.1/8443) 2>/dev/null; then
     # the camera or detector would fail within a few seconds
     sleep 8
-    if [ "$(systemctl show -p NRestarts --value coral-security-cam)" = 0 ] && systemctl is-active -q coral-security-cam; then
-      echo "The camera is running and will start at boot. Open one of:"
-      ip -4 -o addr show scope global up | awk '$2 ~ /^(wlan|usb)/ {split($4, a, "/"); print "  https://" a[1] ":8443"}'
-      exit 0
-    fi
-    break
+    healthy || { problem="stopped just after starting"; break; }
+    echo "The camera is running and will start at boot. Open one of:"
+    ip -4 -o addr show scope global up | awk '$2 ~ /^(wlan|usb)/ {split($4, a, "/"); print "  https://" a[1] ":8443"}'
+    exit 0
   fi
+  ((waited % 30)) || echo "Still waiting ($waited of at most $limit seconds)..."
   sleep 1
 done
-echo "The camera didn't start properly. Its last messages:" >&2
-journalctl -u coral-security-cam -n 15 --no-pager >&2
+echo "The camera $problem. Its last messages:" >&2
+journalctl -u coral-security-cam -n 30 --no-pager >&2
 exit 1
