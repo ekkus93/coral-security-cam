@@ -54,19 +54,30 @@ impl Schedule {
         from_today || from_yesterday
     }
 
-    /// The next time that hours begin (ms since 1970).
+    /// The next time after `now` that `active` becomes true (ms since 1970), if it ever does.
     pub fn next_start(&self, now: i64) -> Option<i64> {
+        if !self.enabled { return None }
         let zone = self.zone();
-        let mut date = Timestamp::from_millisecond(now).ok()?.to_zoned_datetime(zone.clone()).date();
-        for _ in 0..=7 {
+        let from = Timestamp::from_millisecond(now).ok()?;
+        let starts = |t: &i64| *t > now && self.active(*t) && !self.active(*t - 1);
+        // hours lost to a clock change leave up to two weeks between starts
+        let until = now + 16 * 24 * 60 * 60 * 1000;
+        // Hours can begin when a clock change lands inside them, by skipping past
+        // their start or going back to before their end.
+        let best = zone.following(from).map(|t| t.timestamp().as_millisecond()).take_while(|&t| t < until).find(starts);
+        // Otherwise they begin at their start time, which may happen twice.
+        let mut date = from.to_zoned_datetime(zone.clone()).date();
+        for _ in 0..=15 {
             let d = self.days[date.weekday().to_monday_zero_offset() as usize];
             if d.on {
-                let start = date.at((d.from / 60) as i8, (d.from % 60) as i8, 0, 0).to_zoned_datetime(zone.clone()).ok()?.timestamp().as_millisecond();
-                if start > now { return Some(start) }
+                let start = zone.to_ambiguous_zoned_datetime(date.at((d.from / 60) as i8, (d.from % 60) as i8, 0, 0));
+                let found = [start.clone().earlier(), start.later()].into_iter()
+                    .filter_map(|t| Some(t.ok()?.timestamp().as_millisecond())).find(starts);
+                if let Some(found) = found { return Some(best.map_or(found, |b| b.min(found))) }
             }
             date = date.tomorrow().ok()?;
         }
-        None
+        best
     }
 }
 
@@ -114,5 +125,77 @@ mod tests {
         assert!(Schedule { enabled: true, days: [Hours::default(); 7], ..Schedule::default() }.check().is_err());
         assert!(Schedule { days: [Hours { on: true, from: 1440, to: 0 }; 7], ..Schedule::default() }.check().is_err());
         assert!(Schedule { timezone: "Mars/Base".into(), ..Schedule::default() }.check().is_err());
+    }
+
+    fn next(s: &Schedule, now: &str) -> Option<i64> { s.next_start(at(now)) }
+
+    #[test]
+    fn next_start_when_clocks_jump_forward() {
+        // 2:00 to 3:00 doesn't happen on 2026-03-08
+        let cut = only(6, 2 * 60 + 30, 4 * 60);
+        assert_eq!(next(&cut, "2026-03-08T00:00:00-08:00"), Some(at("2026-03-08T03:00:00-07:00")));
+        let lost = only(6, 2 * 60 + 15, 2 * 60 + 45);
+        assert_eq!(next(&lost, "2026-03-08T00:00:00-08:00"), Some(at("2026-03-15T02:15:00-07:00")));
+        // two weeks away
+        assert_eq!(next(&lost, "2026-03-01T02:45:00-08:00"), Some(at("2026-03-15T02:15:00-07:00")));
+    }
+
+    #[test]
+    fn next_start_when_clocks_repeat_an_hour() {
+        // 1:00 to 2:00 happens twice on 2026-11-01
+        let s = only(6, 60 + 30, 2 * 60);
+        assert_eq!(next(&s, "2026-11-01T00:00:00-07:00"), Some(at("2026-11-01T01:30:00-07:00")));
+        assert_eq!(next(&s, "2026-11-01T01:30:00-07:00"), Some(at("2026-11-01T01:30:00-08:00")));
+        // ends in the first pass, and going back to 1:00 resumes it
+        let ends = only(6, 0, 60 + 30);
+        assert_eq!(next(&ends, "2026-11-01T01:45:00-07:00"), Some(at("2026-11-01T01:00:00-08:00")));
+    }
+
+    #[test]
+    fn next_start_skips_hours_that_continue() {
+        let mut s = only(0, 22 * 60, 0); // Monday night runs into Tuesday's hours
+        s.days[1] = Hours { on: true, from: 0, to: 60 };
+        assert_eq!(next(&s, "2026-12-21T23:00:00-08:00"), Some(at("2026-12-28T22:00:00-08:00")));
+        s.days = [Hours { on: true, from: 8 * 60, to: 8 * 60 }; 7];
+        assert_eq!(next(&s, "2026-12-22T12:00:00-08:00"), None, "never stops, so never starts");
+        assert_eq!(Schedule::default().next_start(0), None, "not limited to hours");
+    }
+
+    /// Compares with a minute-by-minute scan of `active` around clock changes.
+    #[test]
+    fn next_start_agrees_with_active() {
+        const MIN: i64 = 60_000;
+        let daily = |from, to| [Hours { on: true, from, to }; 7];
+        let one = |day: usize, from, to| only(day, from, to).days;
+        let mut mixed = daily(23 * 60 + 30, 30);
+        mixed[5] = Hours { on: true, from: 60 + 15, to: 60 + 15 };
+        mixed[6] = Hours { on: true, from: 2 * 60 + 30, to: 60 + 45 };
+        let schedules = [
+            daily(18 * 60, 8 * 60), daily(60 + 30, 2 * 60 + 30), daily(0, 60 + 30), daily(2 * 60 + 15, 2 * 60 + 45), mixed,
+            one(6, 2 * 60 + 30, 4 * 60), one(6, 2 * 60, 3 * 60), one(6, 60, 60), one(5, 22 * 60, 60 + 30),
+        ];
+        // Havana changes at midnight, Lord Howe by half an hour
+        for (zone, change) in [("America/Los_Angeles", "2026-03-08"), ("America/Los_Angeles", "2026-11-01"),
+            ("America/Havana", "2026-03-08"), ("America/Havana", "2026-11-01"),
+            ("Australia/Lord_Howe", "2026-04-05"), ("Australia/Lord_Howe", "2026-10-04")] {
+            let change = at(&format!("{change}T00:00:00Z"));
+            let (first, last) = (change - 9 * 24 * 60 * MIN, change + 9 * 24 * 60 * MIN);
+            for days in schedules {
+                let s = Schedule { enabled: true, days, timezone: zone.into() };
+                let mut starts = vec![];
+                let (mut t, mut was) = (first, s.active(first));
+                while t < last + 16 * 24 * 60 * MIN {
+                    t += MIN;
+                    let is = s.active(t);
+                    if is && !was { starts.push(t) }
+                    was = is;
+                }
+                let around = starts.iter().flat_map(|&t| [t - 1, t]).filter(|&t| t < last);
+                for now in (first..last).step_by(13 * MIN as usize).chain(around) {
+                    let expected = starts.iter().copied().find(|&t| t > now);
+                    assert_eq!(s.next_start(now), expected, "{zone} {now} {:?}", s.days);
+                }
+            }
+        }
     }
 }
