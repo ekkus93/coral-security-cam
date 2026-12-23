@@ -1121,6 +1121,20 @@ mod tests {
             app.store = Store::with_free(&dir, Box::new(move |_| free.ok_or_else(|| std::io::Error::other("no reading")))).unwrap();
             assert_eq!(arrive(&app), expected);
         }
+        // the space ran out right after the last look at it
+        let free = Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+        let f = free.clone();
+        let dir = app.data.join("visits");
+        std::fs::remove_dir_all(&dir).unwrap();
+        app.store = Store::with_free(&dir, Box::new(move |_| Ok(f.load(Relaxed)))).unwrap();
+        let mut w = Watcher::new(&app, &tx, &seen).unwrap();
+        for i in 0..4 {
+            let f = Arc::new(Frame { data: vec![128; WIDTH * HEIGHT * 2], at: Instant::now(), period: 1 });
+            w.see(&f, if i == 0 { &[] } else { &found }, now_ms() + i * 200).unwrap();
+            if i == 0 { assert_eq!(app.status.borrow().pause, None); free.store(0, Relaxed) }
+        }
+        assert!(app.status.borrow().visit.is_some() && app.status.borrow().pause == Some(Pause::Storage));
+        drop(w);
         // other files can be written, but not the usage log
         let log = app.data.join("visits/usage.log");
         let mode = |m| { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&log, std::fs::Permissions::from_mode(m)).unwrap() };
