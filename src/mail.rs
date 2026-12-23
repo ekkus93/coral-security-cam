@@ -104,9 +104,35 @@ struct Job {
     /// See `Config::permits`.
     #[serde(default)]
     permit: u64,
+    /// The visit's key, see `Visit`.
+    #[serde(default)]
+    key: u32,
     /// Dealt with, but the file couldn't be removed.
     #[serde(default)]
     done: bool,
+}
+
+/// What emails need to know about their visit.
+#[derive(Deserialize)]
+struct Parent {
+    #[serde(default)]
+    key: u32,
+    end: Option<i64>,
+    #[serde(default)]
+    saving: bool,
+    clip_seconds: Option<f64>,
+}
+
+/// What to do with a waiting email.
+#[derive(Debug, PartialEq)]
+enum Fate {
+    Send,
+    /// Was sent, isn't wanted any more, or its visit was deleted.
+    Drop,
+    /// Its clip isn't safely stored yet.
+    Later,
+    /// Its visit can't be read right now.
+    Unknown(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,6 +176,8 @@ impl std::error::Error for Stuck {}
 
 struct State {
     config: Config,
+    /// There are saved settings.
+    saved: bool,
     status: Status,
     retry: bool,
     /// Jobs that were dealt with, although their files are still there.
@@ -170,12 +198,12 @@ impl Mail {
 
     fn with_sender(data: &Path, send: Send) -> Result<Self> {
         fs::create_dir_all(data.join("outbox"))?;
-        let config = match fs::read(data.join("email.json")) {
-            Ok(b) => serde_json::from_slice(&b)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        let (config, saved) = match fs::read(data.join("email.json")) {
+            Ok(b) => (serde_json::from_slice(&b)?, true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), false),
             Err(e) => return Err(e.into()),
         };
-        let mail = Self { data: data.into(), state: Mutex::new(State { config, status: Status::default(), retry: false, done: HashSet::new() }), changed: Condvar::new(), send };
+        let mail = Self { data: data.into(), state: Mutex::new(State { config, saved, status: Status::default(), retry: false, done: HashSet::new() }), changed: Condvar::new(), send };
         // on a full or read-only disk the rest still works, and `cancel` runs
         // again before each email
         let unknown = mail.tidy().unwrap_or_else(|e| { eprintln!("email: can't tidy up: {e}"); 0 });
@@ -196,7 +224,7 @@ impl Mail {
         let revision = config.revision;
         let mut config = serde_json::json!(config);
         for private in ["revision", "permits"] { config.as_object_mut().map(|c| c.remove(private)); }
-        serde_json::json!({ "revision": revision, "config": config, "has_password": has_password, "waiting": self.outbox().map_or(0, |o| o.jobs.iter().filter(|j| self.valid(&s, j)).count()), "status": s.status })
+        serde_json::json!({ "revision": revision, "saved": s.saved, "config": config, "has_password": has_password, "waiting": self.outbox().map_or(0, |o| o.jobs.iter().filter(|j| self.fate(&s, j) != Fate::Drop).count()), "status": s.status })
     }
 
     /// Saves an edit of the settings with this revision. Returns false, and
@@ -221,7 +249,7 @@ impl Mail {
         new.follow(&s.config);
         // this also cancels what is no longer wanted; the rest is tidying
         write_atomic(&self.data.join("email.json"), &serde_json::to_vec_pretty(&new)?)?;
-        s.config = new;
+        (s.config, s.saved) = (new, true);
         if let Err(e) = self.cancel(s) { eprintln!("email: can't look for cancelled emails: {e}") }
         s.status.error = None;
         s.retry = true;
@@ -300,7 +328,8 @@ impl Mail {
     /// Call with the state locked, so that the job matches the settings.
     fn queue(&self, s: &mut State, visit: i64, at: i64, kind: Kind) -> Result<Job> {
         let c = &s.config;
-        let job = Job { visit, at, kind, from: c.from.clone(), to: c.to.clone(), permit: kind.permit(c), done: false };
+        let key = self.parent(visit)?.map_or(0, |p| p.key);
+        let job = Job { visit, at, kind, from: c.from.clone(), to: c.to.clone(), permit: kind.permit(c), key, done: false };
         write_atomic(&self.job_file(&job), &serde_json::to_vec(&job)?)?;
         s.done.remove(&self.job_file(&job));
         self.changed.notify_all();
@@ -315,16 +344,34 @@ impl Mail {
         self.data.join("outbox").join(format!("{at}-{kind}.json"))
     }
 
-    /// Whether the job may be sent: it wasn't sent yet, still goes to the same
-    /// people, they wanted it all the time, and its visit wasn't deleted.
-    fn valid(&self, s: &State, j: &Job) -> bool {
-        let c = &s.config;
-        let wanted = match j.kind { Kind::Arrival => true, Kind::Clip => c.clip, Kind::More(_) => c.more };
-        !s.done.contains(&self.job_file(j)) && c.enabled && wanted && j.permit == j.kind.permit(c)
-            && (&j.from, &j.to) == (&c.from, &c.to) && self.dir(j.visit).join("visit.json").exists()
+    /// `None` if the visit was deleted. Only a missing file means that.
+    fn parent(&self, visit: i64) -> Result<Option<Parent>> {
+        let file = self.dir(visit).join("visit.json");
+        match fs::read(&file) {
+            Ok(b) => Ok(Some(serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))?)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", file.display()).into()),
+        }
     }
 
-    /// Only counts files whose name fits what is in them.
+    /// A job may be sent if it wasn't sent yet, still goes to the same people,
+    /// they wanted it all the time, and its visit wasn't deleted.
+    fn fate(&self, s: &State, j: &Job) -> Fate {
+        let c = &s.config;
+        let wanted = match j.kind { Kind::Arrival => true, Kind::Clip => c.clip, Kind::More(_) => c.more };
+        if s.done.contains(&self.job_file(j)) || !c.enabled || !wanted || j.permit != j.kind.permit(c) || (&j.from, &j.to) != (&c.from, &c.to) { return Fate::Drop }
+        match self.parent(j.visit) {
+            Ok(Some(p)) if p.key != j.key => Fate::Drop,
+            // the first seconds may be sent while the visit goes on
+            Ok(Some(p)) if j.kind == Kind::Clip && p.end.is_some() && p.saving => Fate::Later,
+            Ok(Some(p)) if j.kind == Kind::Clip && p.end.is_some() && p.clip_seconds.is_none() => Fate::Drop,
+            Ok(Some(_)) => Fate::Send,
+            Ok(None) => Fate::Drop,
+            Err(e) => Fate::Unknown(e.to_string()),
+        }
+    }
+
+    /// Only counts files whose name and visit fit what is in them.
     fn outbox(&self) -> Result<Outbox> {
         let mut paths = fs::read_dir(self.data.join("outbox"))?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>()?;
         paths.sort();
@@ -336,7 +383,7 @@ impl Mail {
             if unfinished { o.unfinished.push(path); continue }
             match fs::read(&path) {
                 Ok(b) => match serde_json::from_slice::<Job>(&b) {
-                    Ok(j) if self.job_file(&j) == path => if j.done { o.done.push(path) } else { o.jobs.push(j) },
+                    Ok(j) if self.job_file(&j) == path && (matches!(j.kind, Kind::More(_)) || j.visit == j.at) => if j.done { o.done.push(path) } else { o.jobs.push(j) },
                     _ => o.unverified.push(path),
                 },
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -351,10 +398,11 @@ impl Mail {
     fn done(&self, s: &mut State, j: &Job) {
         let file = self.job_file(j);
         if let Err(e) = remove(&file) {
-            if !s.done.insert(file.clone()) { return }
-            // may be possible all the same, and is still known after a restart
+            let first = s.done.insert(file.clone());
+            // May be possible all the same, and is still known after a restart.
+            // Tried again at each pass until it works.
             let noted = serde_json::to_vec(&Job { done: true, ..j.clone() }).map_err(Into::into).and_then(|b| overwrite(&file, &b));
-            eprintln!("email: can't remove {}: {e}{}", file.display(), noted.err().map_or(String::new(), |e| format!("; nor change it: {e}")));
+            if first { eprintln!("email: can't remove {}: {e}{}", file.display(), noted.err().map_or(String::new(), |e| format!("; nor change it: {e}"))) }
             return;
         }
         s.done.remove(&file);
@@ -362,14 +410,15 @@ impl Mail {
         if let Kind::More(_) = j.kind { let _ = remove(&self.dir(j.visit).join(more_picture(j.at))); }
     }
 
-    /// Removes jobs that were sent or may no longer be. Returns the others.
+    /// Removes jobs that were sent or may no longer be. Returns the others,
+    /// also those whose visit can't be read.
     fn cancel(&self, s: &mut State) -> Result<Outbox> {
         let mut o = self.outbox()?;
         for f in &o.done { if remove(f).is_ok() { s.done.remove(f); } }
         o.jobs.retain(|j| {
-            let valid = self.valid(s, j);
-            if !valid { self.done(s, j) }
-            valid
+            let fate = self.fate(s, j);
+            if fate == Fate::Drop { self.done(s, j) }
+            fate != Fate::Drop
         });
         Ok(o)
     }
@@ -386,7 +435,8 @@ impl Mail {
         let needed: Vec<_> = left.jobs.iter().map(|j| self.dir(j.visit).join(more_picture(j.at))).collect();
         for visit in fs::read_dir(self.data.join("visits")).into_iter().flatten().flatten().filter(|_| left.unreadable.is_none()) {
             for f in fs::read_dir(visit.path()).into_iter().flatten().flatten() {
-                if f.file_name().to_string_lossy().starts_with("more-") && !needed.contains(&f.path()) { remove(&f.path())? }
+                let ours = is_more_picture(&f.file_name().to_string_lossy()) && f.file_type().is_ok_and(|t| t.is_file());
+                if ours && !needed.contains(&f.path()) && let Err(e) = remove(&f.path()) { eprintln!("email: can't remove {}: {e}", f.path().display()) }
             }
         }
         Ok(o.unverified.len())
@@ -434,6 +484,11 @@ impl Mail {
                 self.done(&mut self.state.lock().unwrap(), job);
                 return Ok(true);
             }
+            match self.fate(&self.state.lock().unwrap(), job) {
+                Fate::Unknown(e) => { problem = Some(e); continue }
+                Fate::Later => continue,
+                Fate::Send | Fate::Drop => {}
+            }
             // Without this, it couldn't be noted that the email was sent.
             if let Err(e) = File::options().write(true).open(self.job_file(job)) {
                 if e.kind() != ErrorKind::NotFound { problem = Some(format!("{}: {e}", self.job_file(job).display())) }
@@ -449,7 +504,7 @@ impl Mail {
             // very moment when Gmail gets the message.
             let go = || {
                 let s = self.state.lock().unwrap();
-                self.valid(&s, job) && self.job_file(job).exists()
+                self.fate(&s, job) == Fate::Send && self.job_file(job).exists()
             };
             // a corrected password counts, other recipients don't
             let config = self.state.lock().unwrap().config.clone();
@@ -507,6 +562,11 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 fn more_picture(at: i64) -> String { format!("more-{at}.jpg") }
+
+/// Also for the name that it has while it is being written.
+fn is_more_picture(name: &str) -> bool {
+    name.strip_prefix("more-").and_then(|n| n.strip_suffix(".jpg").or(n.strip_suffix(".tmp"))).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// The first of these pictures that exists. If one can't be read, that is an
 /// error at first, and later the email has to do without.
@@ -634,7 +694,7 @@ mod tests {
     }
     fn kinds(m: &Mail) -> Vec<Kind> {
         let s = m.state.lock().unwrap();
-        m.outbox().unwrap().jobs.iter().filter(|j| m.valid(&s, j)).map(|j| j.kind).collect()
+        m.outbox().unwrap().jobs.iter().filter(|j| m.fate(&s, j) != Fate::Drop).map(|j| j.kind).collect()
     }
     const T: i64 = 1_797_941_956_209; // 2026-12-22 04:19 in Los Angeles
 
@@ -1035,6 +1095,135 @@ mod tests {
             while m.send_next(T + 9000).unwrap() {}
             assert!(kinds(&m).is_empty());
         }
+    }
+
+    #[test]
+    fn a_visit_that_cannot_be_read_keeps_its_emails() {
+        for (later, count) in [(GIVE_UP_MS, 3), (GIVE_UP_MS + 1, 0)] {
+            let (m, sent, data) = mail("mail-test-18", vec![]);
+            m.save(Config { gap: 0, ..config() }).unwrap();
+            three(&m, &data);
+            clip(&m.dir(T).join("clip.mp4"));
+            visit(&data, T + 1);
+            m.arrived(T + 1).unwrap();
+            mode(&m.dir(T), 0);
+            assert!(m.send_next(T + 70_000).unwrap(), "the other visit");
+            assert!(m.send_next(T + 70_000).is_err() && sent.lock().unwrap().len() == 1);
+            let m = Mail::with_sender(&data, m.send).unwrap();
+            assert!(m.send_next(T + 70_000).is_err() && files(&m) == 3 && m.view()["waiting"] == 3);
+            mode(&m.dir(T), 0o700);
+            assert!(m.dir(T).join(more_picture(T + 60_000)).exists());
+            if count == 0 { mode(&m.dir(T), 0) }
+            let last = if count == 0 { T + 60_000 + later } else { T + later };
+            while m.send_next(last).unwrap() {}
+            mode(&m.dir(T), 0o700);
+            assert!(sent.lock().unwrap().len() == 1 + count && files(&m) == 0);
+        }
+        // cancelled or deleted meanwhile
+        for delete in [false, true] {
+            let (m, sent, data) = mail("mail-test-18", vec![]);
+            m.save(config()).unwrap();
+            three(&m, &data);
+            mode(&m.dir(T), 0);
+            assert!(m.send_next(T + 70_000).is_err());
+            if !delete { for enabled in [false, true] { m.save(Config { enabled, ..config() }).unwrap() } }
+            mode(&m.dir(T), 0o700);
+            if delete { fs::remove_file(m.dir(T).join("visit.json")).unwrap() }
+            assert!(!m.send_next(T + 70_000).unwrap() && sent.lock().unwrap().is_empty() && files(&m) == 0);
+        }
+    }
+
+    #[test]
+    fn emails_never_go_to_another_visit() {
+        let (m, sent, data) = mail("mail-test-19", vec![]);
+        m.save(config()).unwrap();
+        three(&m, &data);
+        clip(&m.dir(T).join("clip.mp4"));
+        // deleted and forgotten, then another one with the same start
+        fs::write(m.dir(T).join("visit.json"), br#"{"key":7}"#).unwrap();
+        assert!(!m.send_next(T + 70_000).unwrap() && files(&m) == 0);
+        m.more(T, T + 60_000, 2, b"second").unwrap();
+        assert!(m.send_next(T + 70_000).unwrap() && sent.lock().unwrap().len() == 1);
+        // the name fits, but not the visit
+        visit(&data, T + 1);
+        for (kind, name) in [("arrival", 'a'), ("clip", 'b')] {
+            let job = serde_json::json!({ "visit": T + 1, "at": T, "kind": kind, "from": "cam@gmail.com", "to": ["ann@example.com"] });
+            fs::write(data.join(format!("outbox/{T}-{name}.json")), serde_json::to_vec(&job).unwrap()).unwrap();
+        }
+        assert!(!m.send_next(T + 70_000).unwrap());
+        let m = Mail::with_sender(&data, m.send).unwrap();
+        assert!(m.view()["status"]["error"].as_str().unwrap().starts_with("2 waiting"));
+        assert!(!m.send_next(T + 70_000).unwrap() && sent.lock().unwrap().len() == 1 && m.dir(T).join("clip.mp4").exists() && m.dir(T + 1).join("snapshot.jpg").exists());
+    }
+
+    #[test]
+    fn a_clip_waits_until_it_is_safely_stored() {
+        let (m, sent, data) = mail("mail-test-20", vec![]);
+        m.save(config()).unwrap();
+        visit(&data, T);
+        clip(&m.dir(T).join("clip.mp4"));
+        m.arrived(T).unwrap();
+        m.clip_ready(T).unwrap();
+        assert!(m.send_next(T + 20_000).unwrap());
+        let state = |s: &str| fs::write(m.dir(T).join("visit.json"), s).unwrap();
+        state(r#"{"end":9,"saving":true}"#);
+        assert!(!m.send_next(T + 20_000).unwrap() && files(&m) == 1);
+        state(r#"{"end":9,"saving":false,"clip_seconds":0.1}"#);
+        assert!(m.send_next(T + 20_000).unwrap() && !m.send_next(T + 20_000).unwrap() && sent.lock().unwrap().len() == 2);
+        // nothing in it can be played
+        state(r#"{"end":9,"saving":false}"#);
+        m.queue(&mut m.state.lock().unwrap(), T, T, Kind::Clip).unwrap();
+        assert!(!m.send_next(T + 20_000).unwrap() && files(&m) == 0);
+    }
+
+    #[test]
+    fn notes_later_that_an_email_was_sent() {
+        let data = crate::test_dir().join("mail-test-21");
+        let _ = fs::remove_dir_all(&data);
+        let count = Arc::new(Mutex::new(0));
+        let (d, c) = (data.clone(), count.clone());
+        // everything breaks while Gmail takes the first one
+        let send: Send = Box::new(move |_, _, go| {
+            assert!(go());
+            *c.lock().unwrap() += 1;
+            if *c.lock().unwrap() == 1 { mode(&d.join(format!("outbox/{T}-a.json")), 0o400); mode(&d.join("outbox"), 0o500) }
+            Ok(true)
+        });
+        let m = Mail::with_sender(&data, send).unwrap();
+        m.save(Config { gap: 0, ..config() }).unwrap();
+        for id in [T, T + 1] { visit(&data, id); m.arrived(id).unwrap(); }
+        assert!(m.send_next(T + 20_000).unwrap() && m.send_next(T + 20_000).unwrap() && !m.send_next(T + 20_000).unwrap());
+        assert_eq!(*count.lock().unwrap(), 2, "the other one isn't held up");
+        let file = data.join(format!("outbox/{T}-a.json"));
+        let noted = || serde_json::from_slice::<Job>(&fs::read(&file).unwrap()).unwrap().done;
+        assert!(!noted());
+        // the file can be written again, but still not removed
+        mode(&file, 0o600);
+        assert!(!m.send_next(T + 20_000).unwrap() && noted());
+        let m = Mail::with_sender(&data, m.send).unwrap();
+        assert!(!m.send_next(T + 20_000).unwrap() && *count.lock().unwrap() == 2);
+        mode(&data.join("outbox"), 0o700);
+        assert!(!m.send_next(T + 20_000).unwrap() && files(&m) == 0);
+    }
+
+    #[test]
+    fn only_tidies_its_own_pictures() {
+        let (m, _, data) = mail("mail-test-22", vec![]);
+        m.save(config()).unwrap();
+        three(&m, &data);
+        let dir = m.dir(T);
+        for f in ["more-5.jpg", "more-6.tmp", "more-notes.txt", "more-.jpg", "more-x.tmp", "more-7.jpg.bak"] { fs::write(dir.join(f), b"x").unwrap() }
+        fs::create_dir(dir.join("more-8.jpg")).unwrap();
+        std::os::unix::fs::symlink("snapshot.jpg", dir.join("more-9.jpg")).unwrap();
+        let there = |names: &[&str]| names.iter().filter(|n| fs::symlink_metadata(dir.join(n)).is_ok()).count();
+        let job = data.join(format!("outbox/{T}-a.json"));
+        mode(&job, 0);
+        let m = Mail::with_sender(&data, m.send).unwrap();
+        assert_eq!(there(&["more-5.jpg", "more-6.tmp"]), 2, "may belong to the email that can't be read");
+        mode(&job, 0o600);
+        let _m = Mail::with_sender(&data, m.send).unwrap();
+        assert_eq!(there(&["more-5.jpg", "more-6.tmp"]), 0);
+        assert_eq!(there(&["more-notes.txt", "more-.jpg", "more-x.tmp", "more-7.jpg.bak", "more-8.jpg", "more-9.jpg", &more_picture(T + 60_000)]), 7);
     }
 
     #[test]

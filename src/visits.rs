@@ -68,6 +68,10 @@ pub struct Visit {
     /// The clip isn't complete yet, which can be so after the visit's end.
     #[serde(default)]
     pub saving: bool,
+    /// Random, so that an email for another visit with this id can't be taken
+    /// for one of this visit. 0 for visits from older versions.
+    #[serde(default)]
+    pub key: u32,
 }
 
 impl Visit {
@@ -178,6 +182,9 @@ impl Store {
             }
         }
         let id = visit.id;
+        let mut key = [0; 4];
+        getrandom::fill(&mut key)?;
+        visit.key = u32::from_ne_bytes(key).max(1);
         self.save(&visit).inspect_err(|_| { let _ = fs::remove_dir_all(self.path(id)); })?;
         self.visits.lock().unwrap().push(visit);
         self.changes.fetch_add(1, Relaxed);
@@ -416,7 +423,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let store = Store::with_free(&dir, Box::new(|_| Ok(1 << 40))).unwrap();
         for id in 1..=3 {
-            store.add(Visit { id, end: None, people: 1, clip_seconds: None, saving: false }).unwrap();
+            store.add(Visit { id, end: None, people: 1, clip_seconds: None, saving: false, key: 0 }).unwrap();
             fs::write(store.path(id).join("clip.mp4"), vec![0; 600 << 10]).unwrap();
         }
         assert!(!store.delete(1).unwrap(), "a running visit can't be deleted");
@@ -428,7 +435,7 @@ mod tests {
         assert!(store.list()[0].end.is_some());
         assert!(store.delete(3).unwrap() && !store.path(3).exists());
         // an interrupted deletion is completed
-        store.add(Visit { id: 4, end: Some(5), people: 1, clip_seconds: None, saving: false }).unwrap();
+        store.add(Visit { id: 4, end: Some(5), people: 1, clip_seconds: None, saving: false, key: 0 }).unwrap();
         fs::write(store.path(4).join("more-4.jpg"), b"picture").unwrap();
         fs::remove_file(store.path(4).join("visit.json")).unwrap();
         fs::create_dir(dir.join("other")).unwrap();

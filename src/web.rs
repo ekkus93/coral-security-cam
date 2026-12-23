@@ -379,7 +379,7 @@ mod tests {
         let data = crate::test_dir().join(name);
         let _ = std::fs::remove_dir_all(&data);
         let store = Store::open(&data.join("visits")).unwrap();
-        store.add(Visit { id: 5, end: Some(9), people: 1, clip_seconds: Some(1.0), saving: false }).unwrap();
+        store.add(Visit { id: 5, end: Some(9), people: 1, clip_seconds: Some(1.0), saving: false, key: 0 }).unwrap();
         std::fs::write(store.path(5).join("clip.mp4"), b"0123456789").unwrap();
         add_user(&data, "ann", "correct horse");
         let app = App { gate: crate::gate::Gate::new(&Settings::default()), settings: Default::default(), store, mail: Mail::open(&data).unwrap(), setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, capture: Default::default(), stop: Default::default() };

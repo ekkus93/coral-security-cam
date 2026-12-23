@@ -385,7 +385,7 @@ impl<'a> Watcher<'a> {
         match e.presence.update(now, count > 0, settings.empty_after) {
             Some(Change::Left) => { self.finish(); return Ok(()) }
             Some(Change::Arrived) => {
-                let mut visit = Visit { id: now, end: None, people: steady_count.max(1), clip_seconds: None, saving: true };
+                let mut visit = Visit { id: now, end: None, people: steady_count.max(1), clip_seconds: None, saving: true, key: 0 };
                 app.store.cleanup(settings.storage_mb);
                 visit.id = app.store.add(visit.clone())?;
                 let id = visit.id;
@@ -860,7 +860,7 @@ mod tests {
         let app = app("delete-test");
         app.mail.save(crate::mail::Config { enabled: true, gap: 0, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), ..Default::default() }).unwrap();
         for id in [1000, 2000] {
-            app.store.add(Visit { id, end: Some(id), people: 1, clip_seconds: None, saving: false }).unwrap();
+            app.store.add(Visit { id, end: Some(id), people: 1, clip_seconds: Some(1.0), saving: false, key: 0 }).unwrap();
             app.mail.arrived(id).unwrap();
             app.mail.clip_ready(id).unwrap();
             app.mail.more(id, id + 9, 2, &[0; 2 << 20]).unwrap();
@@ -970,7 +970,7 @@ mod tests {
         };
         // the free space before each chunk; returns the clip's length
         let clip = |id: i64, space: &[u64]| {
-            app.store.add(Visit { id, end: None, people: 1, clip_seconds: None, saving: true }).unwrap();
+            app.store.add(Visit { id, end: None, people: 1, clip_seconds: None, saving: true, key: 0 }).unwrap();
             let (tx, rx) = mpsc::channel();
             thread::scope(|s| {
                 let app = &app;

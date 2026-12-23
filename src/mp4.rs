@@ -166,10 +166,12 @@ impl Mp4Writer {
     #[cfg(test)]
     pub fn fail_sync(&mut self) { self.unsure = true }
 
-    /// Makes sure that what was written so far survives a power cut.
+    /// Makes sure that what was written so far survives a power cut. Fails for
+    /// good once it has failed, see `unsure`.
     pub fn sync(&mut self) -> Result<()> {
+        if self.unsure { return Err("an earlier part may not have reached the disk".into()) }
         let r = self.out.as_ref().map_or(Ok(()), File::sync_data);
-        self.unsure |= r.is_err();
+        self.unsure = r.is_err();
         Ok(r?)
     }
 
@@ -362,6 +364,16 @@ mod tests {
         let mut i = 0;
         while i < file.len() { i += u32::from_be_bytes(file[i..i + 4].try_into().unwrap()) as usize }
         assert_eq!(i, file.len());
+    }
+
+    #[test]
+    fn a_failed_sync_is_not_forgotten() {
+        let mut w = Mp4Writer::new(&crate::test_dir().join("mp4-sync-test.mp4"), 1280, 720);
+        w.write_chunk(&[Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 6000 }], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap();
+        w.sync().unwrap();
+        w.fail_sync();
+        for _ in 0..2 { assert!(w.sync().is_err(), "the system would call it a success now") }
+        assert!(w.finish().is_err());
     }
 
     #[test]

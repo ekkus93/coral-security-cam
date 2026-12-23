@@ -10,7 +10,7 @@ export type Status = {
   visits: number
   temperature: number; free_mb: number | null
 }
-export type Visit = { id: number; end: number | null; people: number; clip_seconds: number | null; saving: boolean }
+export type Visit = { id: number; end: number | null; people: number; clip_seconds: number | null; saving: boolean; key: number }
 export type Zone = { x: number; y: number; w: number; h: number }
 /** Minutes since midnight. `to` before `from` ends the next day. */
 export type Hours = { on: boolean; from: number; to: number }
@@ -25,6 +25,8 @@ export type EmailConfig = {
 export type Email = {
   /** Goes back with an edit, so that an old copy can't undo newer changes. */
   revision: number
+  /** False until settings are saved for the first time. */
+  saved: boolean
   config: EmailConfig; has_password: boolean; waiting: number
   status: { last_sent: number | null; error: string | null }
 }

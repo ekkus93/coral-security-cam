@@ -12,7 +12,7 @@ export function EmailSettings({ describe }: { describe: (text: string) => void }
   const [note, setNote] = useState<{ text: string; bad?: boolean }>()
   const show = (e: Email) => {
     // the first time, start with the zone of this device
-    setEmail(e); setC(e.has_password ? e.config : { ...e.config, timezone }); setTo(e.config.to.join(', ')); setPassword(''); setChanged(false)
+    setEmail(e); setC(e.saved ? e.config : { ...e.config, timezone }); setTo(e.config.to.join(', ')); setPassword(''); setChanged(false)
   }
   useEffect(() => { api<Email>('GET', 'email').then(show, e => setNote({ text: message(e), bad: true })) }, [])
   const about = changed ? 'Not saved yet' : email ? (email.status.error ? 'Last alert failed' : email.config.enabled ? 'On' : 'Off') : ''
