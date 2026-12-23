@@ -1,7 +1,7 @@
 //! Writes H.264 as a fragmented MP4: every chunk is playable as soon as it is
 //! on disk, so a power cut loses at most the last chunk.
 
-use crate::{Result, settings::write_atomic};
+use crate::{Result};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -176,7 +176,7 @@ impl Mp4Writer {
     }
 
     /// Fills in the total length and syncs to disk. Returns seconds. If this
-    /// fails, the clip needs `rewrite`.
+    /// fails, the clip needs `repair` and `copy`.
     pub fn finish(mut self) -> Result<f64> {
         if let Some(out) = &mut self.out && self.time > 0 {
             let ms = (self.time * 1000 / TIMESCALE) as u32;
@@ -226,7 +226,7 @@ pub fn first_seconds(path: &Path, limit: f64) -> Result<Option<Vec<u8>>> {
     while (ticks as f64) < limit * TIMESCALE as f64 {
         // ftyp and moov come first, then pairs of moof and mdat
         let mut pair = vec![];
-        let mut chunk_ticks = 0;
+        let mut chunk = None;
         for _ in 0..2 {
             let mut head = [0; 8];
             match f.read_exact(&mut head) {
@@ -239,8 +239,11 @@ pub fn first_seconds(path: &Path, limit: f64) -> Result<Option<Vec<u8>>> {
             pair.extend(head);
             if (&mut f).take(size - 8).read_to_end(&mut pair)? as u64 != size - 8 { break }
             match &head[4..] {
-                b"moof" => chunk_ticks = moof_ticks(&pair[start..])?,
-                b"mdat" => ticks += chunk_ticks,
+                b"moof" => chunk = Some(moof_chunk(&pair[start..])?),
+                b"mdat" => match chunk {
+                    Some((t, bytes)) if bytes + 8 == size => ticks += t,
+                    _ => return Err("damaged clip".into()),
+                },
                 b"moov" => {}
                 _ => continue,
             }
@@ -254,66 +257,114 @@ pub fn first_seconds(path: &Path, limit: f64) -> Result<Option<Vec<u8>>> {
     Ok(Some(out))
 }
 
-/// Length of the chunk that a moof (without its box header) describes.
-fn moof_ticks(b: &[u8]) -> Result<u64> {
+/// Length and bytes of the chunk that a moof (without its box header) describes.
+fn moof_chunk(b: &[u8]) -> Result<(u64, u64)> {
     // sizes of mfhd, traf header, tfhd, tfdt and trun header, as written above
     let samples = b.get(16 + 8 + 16 + 20 + 20..).ok_or("short moof")?;
-    Ok(samples.as_chunks::<12>().0.iter().map(|s| u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))).sum())
+    let word = |b: &[u8]| u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    Ok(samples.as_chunks::<12>().0.iter().fold((0, 0), |(ticks, bytes), s| (ticks + word(s), bytes + word(&s[4..]))))
 }
 
-/// Repairs a clip whose data may not have reached the disk, although it can
-/// still be read: writes all of it to a new file. Returns what `repair` does,
-/// and the size.
-pub fn rewrite(path: &Path) -> Result<Option<(f64, u64)>> {
-    let Some(seconds) = repair(path)? else { return Ok(None) };
-    let data = std::fs::read(path)?;
-    write_atomic(path, &data).inspect_err(|_| { let _ = std::fs::remove_file(path.with_extension("tmp")); })?;
-    Ok(Some((seconds, data.len() as u64)))
+/// Writes all of a clip to a new file that replaces it, for data that may not
+/// have reached the disk although it can still be read. On failure the clip
+/// stays as it was; also returns the bytes that were written all the same.
+pub fn copy(path: &Path) -> std::result::Result<(), (u64, crate::Error)> {
+    let tmp = path.with_extension("tmp");
+    let mut written = 0;
+    let mut run = || -> Result<()> {
+        let (mut from, mut to) = (File::open(path)?, File::create(&tmp)?);
+        let mut buffer = vec![0; 1 << 16];
+        loop {
+            let n = match from.read(&mut buffer) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                r => r?,
+            };
+            if n == 0 { break }
+            let mut done = 0;
+            while done < n {
+                match to.write(&buffer[done..n]) {
+                    Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
+                    Ok(m) => { done += m; written += m as u64 }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        to.sync_all()?;
+        Ok(std::fs::rename(&tmp, path)?)
+    };
+    let r = run();
+    r.map_err(|e| { let _ = std::fs::remove_file(&tmp); (written, e) })
+}
+
+/// Whether a moov (without its box header) has all that a player needs.
+fn can_start(b: &[u8]) -> bool {
+    [b"trak", b"avcC", b"trex", b"mehd"].iter().all(|name| b.windows(4).any(|w| w == *name))
+}
+
+/// Whether only the start of the name was written, and zeros for the rest.
+fn unfinished(name: &[u8], whole: &[u8; 4]) -> bool {
+    let n = name.iter().position(|b| *b == 0).unwrap_or(4);
+    name[..n] == whole[..n] && name[n..].iter().all(|b| *b == 0)
 }
 
 /// Cuts off a chunk that a power cut left half written and fills in the
-/// length. Returns that in seconds, or `None` if there is no complete chunk.
-/// Leaves a complete clip alone, so it can also be used as a check.
+/// length. Returns that in seconds, or `None` if there is no complete chunk or
+/// the file isn't built like ours; then it is left alone.
+/// A complete clip isn't changed either, so this can also be used as a check.
 pub fn repair(path: &Path) -> Result<Option<f64>> {
     let mut f = File::open(path)?;
     let len = f.metadata()?.len();
-    let (mut at, mut good, mut ticks, mut pending) = (0, 0, 0u64, 0u64);
+    let (mut at, mut good, mut ticks) = (0, 0, 0u64);
+    // ticks and bytes that the last moof announced
+    let mut pending = None;
     let (mut duration_at, mut noted) = (None, 0);
     while at + 8 <= len {
         f.seek(SeekFrom::Start(at))?;
         let mut head = [0; 8];
         f.read_exact(&mut head)?;
         let size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        // Is this the incomplete end, or damage with more video behind it?
+        let next = if pending.is_some() { b"mdat" } else { b"moof" };
+        if duration_at.is_some() && &head[4..] != next {
+            if unfinished(&head[4..], next) { break }
+            return Ok(None);
+        }
         if size < 8 || at + size > len { break }
+        let mut body = || -> Result<Vec<u8>> {
+            let mut b = vec![0; size as usize - 8];
+            f.read_exact(&mut b)?;
+            Ok(b)
+        };
         match &head[4..] {
-            b"moof" => {
-                let mut b = vec![0; size as usize - 8];
-                f.read_exact(&mut b)?;
-                let Ok(t) = moof_ticks(&b) else { break };
-                pending = t;
+            b"ftyp" if at == 0 => {}
+            b"moov" if duration_at.is_none() && size < 1 << 20 => {
+                let b = body()?;
+                if !can_start(&b) { return Ok(None) }
+                let Some(i) = b.windows(4).position(|w| w == b"mehd") else { return Ok(None) };
+                let Some(ms) = b.get(i + 8..i + 12) else { return Ok(None) };
+                duration_at = Some(at + 8 + i as u64 + 8);
+                noted = u32::from_be_bytes([ms[0], ms[1], ms[2], ms[3]]);
             }
-            b"moov" if size < 1 << 20 => {
-                let mut b = vec![0; size as usize - 8];
-                f.read_exact(&mut b)?;
-                if let Some(i) = b.windows(4).position(|w| w == b"mehd") && let Some(ms) = b.get(i + 8..i + 12) {
-                    duration_at = Some(at + 8 + i as u64 + 8);
-                    noted = u32::from_be_bytes([ms[0], ms[1], ms[2], ms[3]]);
-                }
+            b"moof" if duration_at.is_some() && size < 1 << 20 => {
+                let Ok(chunk) = moof_chunk(&body()?) else { return Ok(None) };
+                pending = Some(chunk);
             }
-            b"mdat" => { ticks += pending; pending = 0; good = at + size }
-            _ => {}
+            b"mdat" => match pending.take() {
+                Some((t, bytes)) if bytes + 8 == size => { ticks += t; good = at + size }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
         }
         at += size;
     }
-    if ticks == 0 { return Ok(None) }
+    let Some(duration_at) = duration_at.filter(|_| ticks > 0) else { return Ok(None) };
     let ms = (ticks * 1000 / TIMESCALE) as u32;
     if good != len || noted != ms {
         let mut f = File::options().write(true).open(path)?;
         f.set_len(good)?;
-        if let Some(at) = duration_at {
-            f.seek(SeekFrom::Start(at))?;
-            f.write_all(&ms.to_be_bytes())?;
-        }
+        f.seek(SeekFrom::Start(duration_at))?;
+        f.write_all(&ms.to_be_bytes())?;
         f.sync_all()?;
     }
     Ok(Some(ticks as f64 / TIMESCALE as f64))
@@ -364,6 +415,60 @@ mod tests {
         let mut i = 0;
         while i < file.len() { i += u32::from_be_bytes(file[i..i + 4].try_into().unwrap()) as usize }
         assert_eq!(i, file.len());
+    }
+
+    #[test]
+    fn only_repairs_what_it_understands() {
+        let path = crate::test_dir().join("mp4-shape-test.mp4");
+        let mut w = Mp4Writer::new(&path, 1280, 720);
+        for _ in 0..3 { w.write_chunk(&[Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 90_000 }], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap() }
+        w.finish().unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let mut boxes = vec![];
+        let mut i = 0;
+        while i < good.len() { boxes.push(i); i += u32::from_be_bytes(good[i..i + 4].try_into().unwrap()) as usize }
+        assert_eq!(boxes.len(), 8);
+        let find = |name: &[u8]| good.windows(4).position(|w| w == name).unwrap();
+        let renamed = |at: usize| { let mut b = good.clone(); b[at..at + 4].copy_from_slice(b"free"); b };
+        let without = |i: usize| [&good[..boxes[i]], good.get(*boxes.get(i + 1).unwrap_or(&good.len())..).unwrap()].concat();
+        let mut longer = good.clone();
+        longer[boxes[4] + 3] += 1; // a moof that swallows a byte of its mdat
+        let mut other = good.clone();
+        let size = other[boxes[2]..].windows(4).position(|w| w == b"trun").unwrap() + boxes[2] + 4 + 12 + 4;
+        other[size + 3] += 1; // announces more than there is
+        for (what, b) in [("moov", renamed(boxes[1] + 4)), ("trak", renamed(find(b"trak"))), ("avcC", renamed(find(b"avcC"))), ("trex", renamed(find(b"trex"))), ("mehd", renamed(find(b"mehd"))),
+            ("no moov", without(1)), ("no moof", without(4)), ("no mdat", without(3)), ("moof renamed", renamed(boxes[4] + 4)), ("mdat renamed", renamed(boxes[5] + 4)), ("size", longer), ("bytes", other)] {
+            std::fs::write(&path, &b).unwrap();
+            assert_eq!(repair(&path).unwrap_or(None), None, "{what}");
+            assert!(std::fs::read(&path).unwrap() == b, "{what} was changed");
+        }
+        // zeros instead of the end
+        for i in [6, 7] { for part in 0..8 {
+            std::fs::write(&path, [&good[..boxes[i] + part], &[0; 4096][..]].concat()).unwrap();
+            assert_eq!(repair(&path).unwrap(), Some(2.0), "{i} {part}");
+        } }
+        // only the end is missing
+        for (len, seconds) in [(boxes[7] + 9, 2.0), (boxes[6] + 3, 2.0), (boxes[5] + 8, 1.0), (good.len() - 1, 2.0)] {
+            std::fs::write(&path, &good[..len]).unwrap();
+            assert_eq!(repair(&path).unwrap(), Some(seconds));
+            assert_eq!(first_seconds(&path, 30.0).unwrap().unwrap(), std::fs::read(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_copy_replaces_the_clip_or_leaves_it() {
+        use std::os::unix::fs::MetadataExt;
+        let path = crate::test_dir().join("mp4-copy-test.mp4");
+        let data: Vec<u8> = (0..200_000u32).map(|i| ((i * 7) >> 3) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let first = std::fs::metadata(&path).unwrap().ino();
+        copy(&path).unwrap();
+        assert!(std::fs::read(&path).unwrap() == data && std::fs::metadata(&path).unwrap().ino() != first);
+        // a full disk
+        let tmp = path.with_extension("tmp");
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+        assert_eq!(copy(&path).unwrap_err().0, 0);
+        assert!(std::fs::read(&path).unwrap() == data && std::fs::symlink_metadata(&tmp).is_err());
     }
 
     #[test]

@@ -125,8 +125,8 @@ impl App {
         let settings = Settings::load(&data.join("settings.json"))?;
         let app = Self {
             gate: Gate::new(&settings),
+            store: Store::open(&data.join("visits"), daily_bytes(&settings))?,
             settings: settings.into(),
-            store: Store::open(&data.join("visits"))?,
             mail: Mail::open(&data)?,
             setup: Default::default(),
             status: watch::channel(Status::default()).0,
@@ -345,6 +345,8 @@ impl<'a> Watcher<'a> {
         let new = visit.is_some() && app.status.borrow().visit != visit;
         if new || self.slow_values.0.elapsed() > Duration::from_secs(5) {
             app.store.retry(RETRY);
+            // it could be written at the start, but maybe not any more
+            if new && let Err(e) = app.store.usage.probe(now) { eprintln!("can't record: {e}"); app.store.failed() }
             let stop = if !app.store.could_hold(NEXT_CHUNK) { Some(Pause::Storage) }
                 else { (!worth_a_clip(settings.daily_mb, app.store.usage.recent(now))).then_some(Pause::DailyLimit) };
             self.slow_values = (Instant::now(), temperature(), app.store.free_mb(), stop);
@@ -566,6 +568,8 @@ fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJ
     Ok(())
 }
 
+fn daily_bytes(s: &Settings) -> u64 { u64::from(s.daily_mb) << 20 }
+
 /// Whether the daily limit leaves more than a second or two of video.
 fn worth_a_clip(daily_mb: u32, written: u64) -> bool {
     (u64::from(daily_mb) << 20).saturating_sub(written) >= u64::from(BITRATE) / 8 * 5
@@ -630,7 +634,7 @@ fn write_chunk(app: &App, w: &mut Mp4Writer, samples: &[Sample], sets: &(Vec<u8>
     let storage = |e| (Pause::Storage, e);
     let part = w.prepare(samples, sets).map_err(storage)?;
     let now = now_ms();
-    let limit = u64::from(app.settings.read().unwrap().daily_mb) << 20;
+    let limit = daily_bytes(&app.settings.read().unwrap());
     if app.store.usage.recent(now) + part.size() > limit { return Err((Pause::DailyLimit, "the daily limit is reached".into())) }
     if !app.store.room_for(part.size() + SPARE) { return Err(storage("there isn't enough free space".into())) }
     let size = part.size();
@@ -683,16 +687,15 @@ fn close(app: &App, Clip { id, writer, mailed, .. }: Clip, ready: impl Fn(i64)) 
         eprintln!("can't finish the clip of visit {id}, trying to repair it: {e}");
         app.store.failed();
         // what can still be read may not be on the disk, so a check isn't enough
-        crate::mp4::rewrite(&path).map(|r| r.map_or(0.0, |(seconds, bytes)| {
-            if let Err(e) = app.store.usage.add(now_ms(), bytes) { eprintln!("can't count the repair of visit {id}: {e}") }
-            seconds
-        }))
+        let daily = daily_bytes(&app.settings.read().unwrap());
+        app.store.rewrite(id, daily).map(Option::unwrap_or_default)
     }) {
         Ok(seconds) => seconds,
         // the visit stays as it is until the next start
         Err(e) => { eprintln!("can't repair the clip of visit {id}: {e}"); return }
     };
-    if seconds == 0.0 { let _ = std::fs::remove_file(&path); }
+    // what can't be played is kept for a rescue by hand
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) { let _ = std::fs::remove_file(&path); }
     // if this can't be saved, the next start does it
     if let Err(e) = app.store.update(id, |v| { v.clip_seconds = (seconds > 0.0).then_some(seconds); v.saving = false }) {
         eprintln!("can't save visit {id}: {e}");
@@ -735,7 +738,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let settings = Settings::default();
         App {
-            gate: Gate::new(&settings), settings: settings.into(), store: Store::open(&data.join("visits")).unwrap(), mail: Mail::open(&data).unwrap(),
+            gate: Gate::new(&settings), settings: settings.into(), store: Store::open(&data.join("visits"), u64::MAX).unwrap(), mail: Mail::open(&data).unwrap(),
             setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, capture: Default::default(), stop: Default::default(),
         }
     }
@@ -1135,6 +1138,25 @@ mod tests {
         }
         assert!(app.status.borrow().visit.is_some() && app.status.borrow().pause == Some(Pause::Storage));
         drop(w);
+        // the usage log can't be written, from the start or just before the visit
+        for early in [true, false] {
+            let dir = app.data.join("visits");
+            std::fs::remove_dir_all(&dir).unwrap();
+            let log = dir.join("usage.log");
+            let mode = |m| { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&log, std::fs::Permissions::from_mode(m)).unwrap() };
+            let open = || Store::with_free(&dir, Box::new(|_| Ok(1 << 40))).unwrap();
+            app.store = open();
+            assert!(!app.store.troubled());
+            mode(0o400);
+            if early { app.store = open(); }
+            assert_eq!(app.store.troubled(), early);
+            assert_eq!(arrive(&app), (false, Some(Pause::Storage)));
+            mode(0o600);
+            app.store.retry(Duration::ZERO);
+            app.store.update(app.store.list()[0].id, |v| (v.end, v.saving) = (Some(i64::MAX), false)).unwrap();
+            assert!(!app.store.troubled() && app.store.delete(app.store.list()[0].id).unwrap());
+            assert_eq!(arrive(&app), (true, None));
+        }
         // other files can be written, but not the usage log
         let log = app.data.join("visits/usage.log");
         let mode = |m| { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&log, std::fs::Permissions::from_mode(m)).unwrap() };
@@ -1187,9 +1209,9 @@ mod tests {
         std::fs::create_dir(&block).unwrap();
         close(&app, c, ready);
         assert!(state(5) == (None, true) && !app.store.delete(5).unwrap());
-        for _ in 0..2 { assert!(!Store::open(&app.data.join("visits")).unwrap().has_clip(5)) }
+        for _ in 0..2 { assert!(!Store::open(&app.data.join("visits"), u64::MAX).unwrap().has_clip(5)) }
         std::fs::remove_dir(&block).unwrap();
-        for _ in 0..2 { assert!(Store::open(&app.data.join("visits")).unwrap().has_clip(5)) }
+        for _ in 0..2 { assert!(Store::open(&app.data.join("visits"), u64::MAX).unwrap().has_clip(5)) }
         // that fails too
         let mut c = two_seconds(&app, 3);
         c.writer.break_file();
@@ -1198,7 +1220,7 @@ mod tests {
         close(&app, c, ready);
         assert!(state(3) == (None, true) && !app.store.has_clip(3) && !app.store.delete(3).unwrap() && sent.load(Relaxed) == 3);
         mode(0o600);
-        let store = Store::open(&app.data.join("visits")).unwrap();
+        let store = Store::open(&app.data.join("visits"), u64::MAX).unwrap();
         assert!(store.has_clip(3) && store.has_clip(2));
     }
 

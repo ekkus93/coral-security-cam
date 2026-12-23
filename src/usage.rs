@@ -12,7 +12,13 @@ const DAY_MS: i64 = 24 * 3600 * 1000;
 const MANY: usize = 2000;
 
 /// A file with one line per write: time (ms since 1970) and bytes.
-pub struct Usage { path: PathBuf, state: Mutex<State> }
+pub struct Usage {
+    path: PathBuf,
+    state: Mutex<State>,
+    /// As on a failing disk.
+    #[cfg(test)]
+    pub fail_sync: std::sync::atomic::AtomicBool,
+}
 
 #[derive(Default)]
 struct State {
@@ -37,7 +43,7 @@ impl Usage {
     /// Works without space for writing, or even a readable file; `add` then fails.
     pub fn open(path: &Path, now: i64, first: impl FnOnce() -> Vec<(i64, u64)>) -> Self {
         let mut s = State::default();
-        let usage = Self { path: path.into(), state: Mutex::default() };
+        let usage = Self { path: path.into(), state: Mutex::default(), #[cfg(test)] fail_sync: Default::default() };
         if let Err(e) = usage.load(&mut s, now, first).and_then(|_| usage.tidy(&mut s, now)) {
             eprintln!("can't tidy up {}: {e}", path.display());
         }
@@ -80,7 +86,7 @@ impl Usage {
     }
 
     /// Call before writing, so that a crash can't hide a write. If it fails,
-    /// don't write.
+    /// don't write; then it doesn't count either.
     pub fn add(&self, now: i64, bytes: u64) -> Result<()> {
         self.check(now)?;
         let mut s = self.state.lock().unwrap();
@@ -89,8 +95,12 @@ impl Usage {
         let mut f = File::options().append(true).create(true).open(&self.path)?;
         s.lines += 1;
         // starts a new line, as the last one may be damaged
-        f.write_all(format!("\n{now} {bytes}\n").as_bytes())?;
-        f.sync_data()?;
+        if let Err(e) = f.write_all(format!("\n{now} {bytes}\n").as_bytes()).and_then(|_| self.sync(&f)) {
+            // the line may be there all the same
+            s.rewrite = true;
+            let _ = self.compact(&mut s, now);
+            return Err(e.into());
+        }
         s.writes.push((now, bytes));
         Ok(())
     }
@@ -105,13 +115,19 @@ impl Usage {
         let _ = self.compact(&mut s, at);
     }
 
+    fn sync(&self, f: &File) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_sync.load(std::sync::atomic::Ordering::Relaxed) { return Err(std::io::Error::other("sync failed")) }
+        f.sync_data()
+    }
+
     /// Finds out whether `add` would work, without adding anything.
     pub fn probe(&self, now: i64) -> Result<()> {
         self.check(now)?;
         let _s = self.state.lock().unwrap();
         let mut f = File::options().append(true).create(true).open(&self.path)?;
         f.write_all(b"\n")?;
-        Ok(f.sync_data()?)
+        Ok(self.sync(&f)?)
     }
 
     fn tidy(&self, s: &mut State, now: i64) -> Result<()> {
@@ -200,6 +216,21 @@ mod tests {
         u.probe(1004).unwrap();
         u.add(1004, 1).unwrap();
         assert_eq!(Usage::open(&path, 2000, Vec::new).recent(2000), 81);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_failed_reservation_does_not_count() {
+        let path = crate::test_dir().join("usage-sync.log");
+        let _ = fs::remove_file(&path);
+        let u = Usage::open(&path, 1000, || vec![(900, 40)]);
+        u.fail_sync.store(true, std::sync::atomic::Ordering::Relaxed);
+        for at in [1000, 1001] { assert!(u.add(at, 400_753).is_err()) }
+        assert!(u.probe(1002).is_err());
+        assert_eq!((u.recent(1002), Usage::open(&path, 1002, Vec::new).recent(1002)), (40, 40));
+        u.fail_sync.store(false, std::sync::atomic::Ordering::Relaxed);
+        u.add(1003, 5).unwrap();
+        assert_eq!(Usage::open(&path, 1003, Vec::new).recent(1003), 45);
         fs::remove_file(&path).unwrap();
     }
 

@@ -97,11 +97,16 @@ pub struct Store {
 
 impl Store {
     /// Reads all visits; one cut off by a crash or power cut is completed.
-    pub fn open(dir: &Path) -> Result<Self> { Self::with_free(dir, Box::new(free_bytes)) }
+    /// Writes at most until `daily` bytes are reached in 24 hours.
+    pub fn open(dir: &Path, daily: u64) -> Result<Self> { Self::load(dir, daily, Box::new(free_bytes)) }
 
-    pub(crate) fn with_free(dir: &Path, free: Free) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn with_free(dir: &Path, free: Free) -> Result<Self> { Self::load(dir, u64::MAX, free) }
+
+    fn load(dir: &Path, daily: u64, free: Free) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let mut visits = vec![];
+        let mut unsure = vec![];
         // housekeeping can fail, for example on a full disk; the live view and
         // the older visits are still of use then
         let mut trouble = None;
@@ -130,23 +135,9 @@ impl Store {
             if v.end.is_none() { v.end = Some(modified(&path.join("visit.json")).unwrap_or(v.id).max(v.id)) }
             // Also checks finished ones: saving the end of a clip can fail.
             // A pending clip may only look right because the system still has it
-            // in memory.
-            let checked = if before.saving && before.end.is_some() { mp4::rewrite(&clip).map(|r| r.map(|r| r.0)) } else { mp4::repair(&clip) };
-            match checked {
-                Ok(Some(seconds)) => (v.clip_seconds, v.saving) = (Some(seconds), false),
-                // was complete once, so it is kept for a rescue by hand
-                Ok(None) if before.finished() && fs::metadata(&clip).is_ok_and(|m| m.len() > 0) => {
-                    if before.clip_seconds.is_some() { eprintln!("can't make sense of {}, so it isn't shown", clip.display()) }
-                    v.clip_seconds = None;
-                }
-                Ok(None) => {
-                    if let Err(e) = fs::remove_file(&clip) { failed(&clip, &e) }
-                    (v.clip_seconds, v.saving) = (None, false);
-                }
-                Err(e) if is_missing(&e) => (v.clip_seconds, v.saving) = (None, false),
-                // it may still be there, so the next start tries again
-                Err(e) => { failed(&clip, &e); (v.clip_seconds, v.saving) = (None, true) }
-            }
+            // in memory; see below.
+            if before.saving && before.end.is_some() { unsure.push(v.id) }
+            else if let Err(e) = settle(&mut v, &clip, mp4::repair(&clip)) { failed(&clip, &e) }
             if v != before && let Err(e) = serde_json::to_vec(&v).map_err(Into::into).and_then(|b| write_atomic(&path.join("visit.json"), &b)) { failed(&path, &e) }
             visits.push(v);
         }
@@ -156,9 +147,32 @@ impl Store {
         let clips = || visits.iter().map(|v| dir.join(v.id.to_string()).join("clip.mp4"))
             .filter_map(|c| Some((modified(&c).ok()?, fs::metadata(&c).ok()?.len()))).collect();
         let usage = Usage::open(&dir.join("usage.log"), now_ms(), clips);
-        if usage.check(now_ms()).is_err() { trouble = Some(Instant::now()) }
+        if let Err(e) = usage.probe(now_ms()) { failed(&dir.join("usage.log"), &e) }
         let deleted = fs::read_to_string(dir.join(DELETED)).unwrap_or_default().lines().filter_map(|l| l.parse().ok()).collect();
-        Ok(Self { trouble: Mutex::new(trouble), deleted: Mutex::new(deleted), dir: dir.into(), visits: Mutex::new(visits), changes: AtomicU64::new(0), usage, free })
+        let store = Self { trouble: Mutex::new(trouble), deleted: Mutex::new(deleted), dir: dir.into(), visits: Mutex::new(visits), changes: AtomicU64::new(0), usage, free };
+        for id in unsure {
+            let clip = store.path(id).join("clip.mp4");
+            let r = store.rewrite(id, daily);
+            let mut problem = None;
+            if let Err(e) = store.update(id, |v| problem = settle(v, &clip, r).err()) { eprintln!("can't save visit {id}: {e}") }
+            if let Some(e) = problem { eprintln!("can't repair the clip of visit {id}: {e}"); store.failed() }
+        }
+        Ok(store)
+    }
+
+    /// Repairs a clip whose data may not have reached the disk, although it can
+    /// still be read, by writing all of it again. Returns its length in seconds,
+    /// or `None` if it can't be played. Fails, and leaves the clip to a later
+    /// try, if there is no room for the copy.
+    pub fn rewrite(&self, id: i64, daily: u64) -> Result<Option<f64>> {
+        let clip = self.path(id).join("clip.mp4");
+        let Some(seconds) = mp4::repair(&clip)? else { return Ok(None) };
+        let (now, size) = (now_ms(), fs::metadata(&clip)?.len());
+        if self.usage.recent(now).saturating_add(size) > daily { return Err("the daily limit leaves no room for a copy".into()) }
+        if (self.free)(&self.dir)? < KEEP_FREE + size { return Err("there isn't enough free space for a copy".into()) }
+        self.usage.add(now, size)?;
+        mp4::copy(&clip).map_err(|(written, e)| { self.usage.correct(now, size, written); e })?;
+        Ok(Some(seconds))
     }
 
     pub fn path(&self, id: i64) -> PathBuf { self.dir.join(id.to_string()) }
@@ -287,6 +301,24 @@ impl Store {
     fn save(&self, v: &Visit) -> Result<()> {
         self.note(write_atomic(&self.path(v.id).join("visit.json"), &serde_json::to_vec(v)?))
     }
+}
+
+/// Notes in the visit what a check of its clip found. Fails if that can't be
+/// told yet; the clip then stays pending.
+fn settle(v: &mut Visit, clip: &Path, checked: Result<Option<f64>>) -> Result<()> {
+    let known = v.clip_seconds.is_some() || v.saving;
+    let size = checked.and_then(|seconds| Ok((seconds, fs::metadata(clip)?.len())));
+    (v.clip_seconds, v.saving) = (None, false);
+    match size {
+        Ok((Some(seconds), _)) => v.clip_seconds = Some(seconds),
+        Ok((None, 0)) => fs::remove_file(clip)?,
+        // kept for a rescue by hand
+        Ok((None, _)) => if known { eprintln!("can't make sense of {}, so it isn't shown", clip.display()) },
+        Err(e) if is_missing(&e) => {}
+        // it may still be there, so the next start tries again
+        Err(e) => { v.saving = true; return Err(e) }
+    }
+    Ok(())
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -431,7 +463,7 @@ mod tests {
         store.cleanup(1);
         assert_eq!(store.list().iter().map(|v| v.id).collect::<Vec<_>>(), [3]);
         // reopening closes the visit that was cut off
-        let store = Store::open(&dir).unwrap();
+        let store = Store::open(&dir, u64::MAX).unwrap();
         assert!(store.list()[0].end.is_some());
         assert!(store.delete(3).unwrap() && !store.path(3).exists());
         // an interrupted deletion is completed
@@ -439,7 +471,7 @@ mod tests {
         fs::write(store.path(4).join("more-4.jpg"), b"picture").unwrap();
         fs::remove_file(store.path(4).join("visit.json")).unwrap();
         fs::create_dir(dir.join("other")).unwrap();
-        let store = Store::open(&dir).unwrap();
+        let store = Store::open(&dir, u64::MAX).unwrap();
         assert!(store.list().is_empty() && !store.path(4).exists() && dir.join("other").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -485,7 +517,7 @@ mod tests {
     #[test]
     fn completes_interrupted_clips() {
         let dir = fresh("recover-test");
-        let store = Store::open(&dir).unwrap();
+        let store = Store::open(&dir, u64::MAX).unwrap();
         let sets = (vec![0x67, 66, 0, 31], vec![0x68, 1]);
         let clip = |id: i64, chunks: usize| {
             let mut w = mp4::Mp4Writer::new(&store.path(id).join("clip.mp4"), 1280, 720);
@@ -502,7 +534,7 @@ mod tests {
         // 5 never got a clip, 6 was still going on
         store.update(6, |v| v.end = None).unwrap();
         for _ in 0..2 {
-            let all = Store::open(&dir).unwrap();
+            let all = Store::open(&dir, u64::MAX).unwrap();
             let mut seen = all.list();
             seen.reverse();
             assert_eq!(seen.iter().map(|v| v.clip_seconds).collect::<Vec<_>>(), [Some(2.0), Some(2.0), Some(1.0), None, None, None]);
@@ -514,27 +546,27 @@ mod tests {
     #[test]
     fn deleting_a_clip_does_not_refund_its_bytes() {
         let dir = fresh("refund-test");
-        let store = Store::open(&dir).unwrap();
+        let store = Store::open(&dir, u64::MAX).unwrap();
         store.add(Visit { id: 1, end: Some(2), clip_seconds: Some(1.0), ..Default::default() }).unwrap();
         fs::write(store.path(1).join("clip.mp4"), vec![0; 5000]).unwrap();
         // an update from a version that didn't keep count
         fs::remove_file(dir.join("usage.log")).unwrap();
-        let store = Store::open(&dir).unwrap();
+        let store = Store::open(&dir, u64::MAX).unwrap();
         store.usage.add(now_ms(), 70).unwrap();
         let before = store.changes();
         assert!(store.delete(1).unwrap() && store.changes() != before);
-        assert_eq!(Store::open(&dir).unwrap().usage.recent(now_ms()), 5070);
+        assert_eq!(Store::open(&dir, u64::MAX).unwrap().usage.recent(now_ms()), 5070);
     }
 
     #[test]
     fn a_repeated_time_makes_a_new_visit() {
-        let store = Store::open(&fresh("repeat-test")).unwrap();
+        let store = Store::open(&fresh("repeat-test"), u64::MAX).unwrap();
         let add = |people| store.add(Visit { id: 5, people, saving: true, ..Default::default() }).unwrap();
         assert_eq!([add(1), add(2)], [5, 6]);
         store.update(5, |v| (v.end, v.saving) = (Some(7), false)).unwrap();
         fs::write(store.path(5).join("snapshot.jpg"), b"first").unwrap();
         // also after a restart
-        let store = Store::open(&store.dir).unwrap();
+        let store = Store::open(&store.dir, u64::MAX).unwrap();
         assert_eq!(store.add(Visit { id: 5, people: 3, saving: true, ..Default::default() }).unwrap(), 7);
         assert!(!store.path(7).join("snapshot.jpg").exists());
         assert!(store.delete(5).unwrap());
@@ -552,7 +584,7 @@ mod tests {
     fn checks_finished_clips_too() {
         use std::os::unix::fs::PermissionsExt;
         let dir = fresh("stale-test");
-        let store = Store::open(&dir).unwrap();
+        let store = Store::open(&dir, u64::MAX).unwrap();
         for id in 1..=5 {
             store.add(Visit { id, end: Some(id), clip_seconds: Some(2.0), ..Default::default() }).unwrap();
             let mut w = mp4::Mp4Writer::new(&store.path(id).join("clip.mp4"), 1280, 720);
@@ -568,13 +600,13 @@ mod tests {
         mode(0);
         let read = |s: &Store| s.list().iter().rev().map(|v| (v.clip_seconds, v.saving)).collect::<Vec<_>>();
         for _ in 0..2 {
-            let s = Store::open(&dir).unwrap();
+            let s = Store::open(&dir, u64::MAX).unwrap();
             assert_eq!(read(&s), [(Some(2.0), false), (Some(2.0), false), (Some(1.0), false), (None, false), (None, true)]);
             assert!(s.troubled() && !s.has_clip(5) && !s.delete(5).unwrap(), "can't be read, so nobody knows");
             assert!(fs::read(clip(1)).unwrap() == good && fs::read(clip(2)).unwrap() == good);
         }
         mode(0o600);
-        let s = Store::open(&dir).unwrap();
+        let s = Store::open(&dir, u64::MAX).unwrap();
         assert!(read(&s)[4] == (Some(2.0), false) && !s.troubled() && s.has_clip(5));
     }
 
@@ -592,7 +624,7 @@ mod tests {
     #[test]
     fn a_deleted_visit_is_never_replaced() {
         let dir = fresh("tombstone-test");
-        let store = Store::open(&dir).unwrap();
+        let store = Store::open(&dir, u64::MAX).unwrap();
         let add = |s: &Store| s.add(Visit { id: 5, end: Some(5), ..Default::default() }).unwrap();
         assert_eq!(add(&store), 5);
         assert!(store.delete(5).unwrap());
@@ -600,7 +632,7 @@ mod tests {
         // by the cleanup, and after a restart
         store.cleanup(0);
         assert!(store.list().is_empty());
-        let store = Store::open(&dir).unwrap();
+        let store = Store::open(&dir, u64::MAX).unwrap();
         assert!(add(&store) == 7 && !store.path(5).exists());
         // only so many are remembered
         for id in 0..=DELETED_MAX as i64 { store.deleted.lock().unwrap().push_back(id) }
@@ -611,16 +643,71 @@ mod tests {
     #[test]
     fn a_destroyed_clip_is_kept_but_not_shown() {
         let dir = fresh("damaged-test");
-        let store = Store::open(&dir).unwrap();
+        let store = Store::open(&dir, u64::MAX).unwrap();
         let garbage: [&[u8]; 4] = [b"x", b"not a video at all", &[0; 5000], b""];
         for (i, bytes) in garbage.iter().enumerate() {
             let id = store.add(Visit { id: i as i64 + 1, end: Some(9), clip_seconds: Some(6.03), ..Default::default() }).unwrap();
             fs::write(store.path(id).join("clip.mp4"), bytes).unwrap();
         }
         for _ in 0..3 {
-            let s = Store::open(&dir).unwrap();
+            let s = Store::open(&dir, u64::MAX).unwrap();
             assert!(s.list().iter().all(|v| v.clip_seconds.is_none() && v.finished() && !s.has_clip(v.id)));
             for (i, bytes) in garbage.iter().enumerate() { assert_eq!(fs::read(s.path(i as i64 + 1).join("clip.mp4")).ok().as_deref(), (!bytes.is_empty()).then_some(*bytes)) }
         }
+    }
+
+    fn write_clip(path: &Path, chunks: usize) {
+        let mut w = mp4::Mp4Writer::new(path, 1280, 720);
+        for _ in 0..chunks { w.write_chunk(&[mp4::Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 90_000 }], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap() }
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn a_read_failure_does_not_cost_a_damaged_clip() {
+        use std::os::unix::fs::PermissionsExt;
+        for saving in [false, true] {
+            let dir = fresh("unreadable-test");
+            let store = Store::open(&dir, u64::MAX).unwrap();
+            store.add(Visit { id: 1, end: Some(2), clip_seconds: Some(6.0), saving, ..Default::default() }).unwrap();
+            let clip = store.path(1).join("clip.mp4");
+            fs::write(&clip, b"x").unwrap();
+            // first the file, then its directory can't be read
+            for path in [clip.clone(), clip.parent().unwrap().into()] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+                let s = Store::open(&dir, u64::MAX).unwrap();
+                assert!(s.list().iter().all(|v| v.clip_seconds.is_none() && v.saving));
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            for _ in 0..2 {
+                let s = Store::open(&dir, u64::MAX).unwrap();
+                assert!(s.list()[0].finished() && !s.has_clip(1) && fs::read(&clip).unwrap() == b"x");
+            }
+        }
+    }
+
+    #[test]
+    fn a_repair_needs_room_and_is_counted_once() {
+        let dir = fresh("rewrite-test");
+        let store = Store::open(&dir, u64::MAX).unwrap();
+        store.add(Visit { id: 1, end: Some(2), saving: true, ..Default::default() }).unwrap();
+        let clip = store.path(1).join("clip.mp4");
+        write_clip(&clip, 3);
+        let whole = fs::read(&clip).unwrap();
+        let size = whole.len() as u64;
+        store.usage.add(now_ms(), size).unwrap();
+        let state = |s: &Store| (s.list()[0].clip_seconds, s.list()[0].saving, s.usage.recent(now_ms()));
+        let waits = (None, true, size);
+        let free = |bytes: Option<u64>| -> Free { Box::new(move |_| bytes.ok_or_else(|| io::Error::other("no reading"))) };
+        assert_eq!(state(&Store::open(&dir, 2 * size - 1).unwrap()), waits, "the daily limit");
+        assert_eq!(state(&Store::with_free(&dir, free(Some(KEEP_FREE + size - 1))).unwrap()), waits);
+        assert_eq!(state(&Store::with_free(&dir, free(None)).unwrap()), waits);
+        // the copy fails
+        fs::create_dir(clip.with_extension("tmp")).unwrap();
+        assert_eq!(state(&Store::open(&dir, u64::MAX).unwrap()), waits);
+        fs::remove_dir(clip.with_extension("tmp")).unwrap();
+        assert!(fs::read(&clip).unwrap() == whole);
+        // just enough
+        for _ in 0..2 { assert_eq!(state(&Store::load(&dir, 2 * size, free(Some(KEEP_FREE + size))).unwrap()), (Some(3.0), false, 2 * size)) }
+        assert!(fs::read(&clip).unwrap() == whole);
     }
 }
