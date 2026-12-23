@@ -95,11 +95,23 @@ impl Usage {
         Ok(())
     }
 
-    /// Only `written` of the bytes that were added at `at` were written. Until
-    /// the file says so too, a restart counts all of them.
+    /// Only `written` of the bytes that were added at `at` were written. If the
+    /// file can't say so either, a restart counts all of them.
     pub fn correct(&self, at: i64, bytes: u64, written: u64) {
         let mut s = self.state.lock().unwrap();
-        if let Some(w) = s.writes.iter_mut().rev().find(|w| **w == (at, bytes)) { (w.1, s.rewrite) = (written, true) }
+        let Some(w) = s.writes.iter_mut().rev().find(|w| **w == (at, bytes)) else { return };
+        (w.1, s.rewrite) = (written, true);
+        // otherwise the next `check` does it
+        let _ = self.compact(&mut s, at);
+    }
+
+    /// Finds out whether `add` would work, without adding anything.
+    pub fn probe(&self, now: i64) -> Result<()> {
+        self.check(now)?;
+        let _s = self.state.lock().unwrap();
+        let mut f = File::options().append(true).create(true).open(&self.path)?;
+        f.write_all(b"\n")?;
+        Ok(f.sync_data()?)
     }
 
     fn tidy(&self, s: &mut State, now: i64) -> Result<()> {
@@ -177,8 +189,16 @@ mod tests {
         u.correct(1001, 70, 0);
         u.correct(1002, 90, 30);
         assert_eq!(u.recent(2000), 80);
-        assert_eq!(Usage::open(&path, 2000, Vec::new).recent(2000), 210, "a restart in between counts too much, not too little");
-        u.add(1003, 1).unwrap();
+        assert_eq!(Usage::open(&path, 2000, Vec::new).recent(2000), 80, "also right after a restart");
+        // the correction can't be written: a restart counts too much, not too little
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        u.add(1003, 400).unwrap();
+        u.correct(1003, 400, 0);
+        assert_eq!((u.recent(2000), Usage::open(&path, 2000, Vec::new).recent(2000)), (80, 480));
+        assert!(u.add(1004, 1).is_err() && u.probe(1004).is_err());
+        fs::remove_dir(path.with_extension("tmp")).unwrap();
+        u.probe(1004).unwrap();
+        u.add(1004, 1).unwrap();
         assert_eq!(Usage::open(&path, 2000, Vec::new).recent(2000), 81);
         fs::remove_file(&path).unwrap();
     }

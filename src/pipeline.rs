@@ -340,21 +340,23 @@ impl<'a> Watcher<'a> {
             if self.evidence.running.is_none() { self.evidence = Evidence { period, ..Evidence::default() } }
         }
 
-        if self.slow_values.0.elapsed() > Duration::from_secs(5) {
+        let visit = self.evidence.running.as_ref().map(|r| r.visit.id);
+        // a new visit must not start with an old idea of the space
+        let new = visit.is_some() && app.status.borrow().visit != visit;
+        if new || self.slow_values.0.elapsed() > Duration::from_secs(5) {
             app.store.retry(RETRY);
             let stop = if !app.store.could_hold(NEXT_CHUNK) { Some(Pause::Storage) }
                 else { (!worth_a_clip(settings.daily_mb, app.store.usage.recent(now))).then_some(Pause::DailyLimit) };
             self.slow_values = (Instant::now(), temperature(), app.store.free_mb(), stop);
         }
-        let visit = self.evidence.running.as_ref().map(|r| r.visit.id);
+        let blocked = if app.store.troubled() { Some(Pause::Storage) } else { self.slow_values.3 };
         // the recorder may still be busy with the last visit
         let capture = app.capture.lock().unwrap().now.filter(|c| Some(c.0) == visit);
         let pause = if paused { Some(Pause::Setup) }
             else if !settings.armed { Some(Pause::Off) }
             else if !planned { Some(Pause::Schedule) }
-            else if visit.is_some() { capture.and_then(|c| c.1) }
-            else if app.store.troubled() { Some(Pause::Storage) }
-            else { self.slow_values.3 };
+            // before the first piece of video is refused, too
+            else { capture.and_then(|c| c.1).or(blocked) };
         app.status.send_modify(|s| {
             if s.occupied != self.presence.occupied || s.since == 0 { s.since = now }
             s.occupied = self.presence.occupied;
@@ -637,7 +639,9 @@ fn write_chunk(app: &App, w: &mut Mp4Writer, samples: &[Sample], sets: &(Vec<u8>
         app.store.usage.correct(now, size, written);
         app.store.failed();
         storage(e)
-    })
+    })?;
+    app.store.worked();
+    Ok(())
 }
 
 /// A clip that can't go on keeps what it has; the next visit tries again.
@@ -678,7 +682,11 @@ fn close(app: &App, Clip { id, writer, mailed, .. }: Clip, ready: impl Fn(i64)) 
     let seconds = match writer.finish().or_else(|e| {
         eprintln!("can't finish the clip of visit {id}, trying to repair it: {e}");
         app.store.failed();
-        crate::mp4::repair(&path).map(Option::unwrap_or_default)
+        // what can still be read may not be on the disk, so a check isn't enough
+        crate::mp4::rewrite(&path).map(|r| r.map_or(0.0, |(seconds, bytes)| {
+            if let Err(e) = app.store.usage.add(now_ms(), bytes) { eprintln!("can't count the repair of visit {id}: {e}") }
+            seconds
+        }))
     }) {
         Ok(seconds) => seconds,
         // the visit stays as it is until the next start
@@ -1088,6 +1096,43 @@ mod tests {
         assert_eq!(durations(&at, at[2] + Duration::from_millis(50)), [9000, 6000, 4500]);
     }
 
+    #[test]
+    fn never_claims_to_record_without_space() {
+        let mut app = app("claim-test");
+        let (tx, _rx) = mpsc::channel();
+        let seen = AtomicI64::new(0);
+        let found = [Detection { class: 0, score: 0.9, bbox: [0.1, 0.1, 0.9, 0.5] }];
+        // three pictures with a person; the recorder says that all is well
+        let arrive = |app: &App| {
+            let mut w = Watcher::new(app, &tx, &seen).unwrap();
+            for i in 0..4 {
+                let f = Arc::new(Frame { data: vec![128; WIDTH * HEIGHT * 2], at: Instant::now(), period: 1 });
+                w.see(&f, &found, now_ms() + i * 200).unwrap();
+                let visit = app.status.borrow().visit;
+                app.capture.lock().unwrap().now = visit.map(|v| (v, None));
+            }
+            let s = app.status.borrow().clone();
+            assert!(s.visit.is_some() && app.store.list().len() == 1);
+            (s.recording, s.pause)
+        };
+        for (free, expected) in [(Some(0), (false, Some(Pause::Storage))), (None, (false, Some(Pause::Storage))), (Some(1 << 40), (true, None))] {
+            let dir = app.data.join("visits");
+            std::fs::remove_dir_all(&dir).unwrap();
+            app.store = Store::with_free(&dir, Box::new(move |_| free.ok_or_else(|| std::io::Error::other("no reading")))).unwrap();
+            assert_eq!(arrive(&app), expected);
+        }
+        // other files can be written, but not the usage log
+        let log = app.data.join("visits/usage.log");
+        let mode = |m| { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&log, std::fs::Permissions::from_mode(m)).unwrap() };
+        mode(0o400);
+        app.store.failed();
+        app.store.retry(Duration::ZERO);
+        assert!(app.store.troubled());
+        mode(0o600);
+        app.store.retry(Duration::ZERO);
+        assert!(!app.store.troubled());
+    }
+
     /// A clip of two seconds that isn't finished.
     fn two_seconds(app: &App, id: i64) -> Clip {
         let mut writer = Mp4Writer::new(&app.store.path(id).join("clip.mp4"), 1280, 720);
@@ -1110,13 +1155,34 @@ mod tests {
         c.writer.break_file();
         close(&app, c, ready);
         assert!(state(2) == (Some(2.0), false) && app.store.troubled() && sent.load(Relaxed) == 2);
+        // a failed sync isn't forgotten, although everything looks right; the
+        // rewritten file replaces the one that may not be on the disk
+        use std::os::unix::fs::MetadataExt;
+        app.store.add(Visit { id: 4, end: Some(4), saving: true, ..Visit::default() }).unwrap();
+        let mut c = two_seconds(&app, 4);
+        let file = app.store.path(4).join("clip.mp4");
+        let first = std::fs::metadata(&file).unwrap().ino();
+        c.writer.fail_sync();
+        close(&app, c, ready);
+        assert!(state(4) == (Some(2.0), false) && sent.load(Relaxed) == 3 && std::fs::metadata(&file).unwrap().ino() != first);
+        // and stays pending if that can't be written
+        app.store.add(Visit { id: 5, end: Some(5), saving: true, ..Visit::default() }).unwrap();
+        let mut c = two_seconds(&app, 5);
+        c.writer.fail_sync();
+        let block = app.store.path(5).join("clip.tmp");
+        std::fs::create_dir(&block).unwrap();
+        close(&app, c, ready);
+        assert!(state(5) == (None, true) && !app.store.delete(5).unwrap());
+        for _ in 0..2 { assert!(!Store::open(&app.data.join("visits")).unwrap().has_clip(5)) }
+        std::fs::remove_dir(&block).unwrap();
+        for _ in 0..2 { assert!(Store::open(&app.data.join("visits")).unwrap().has_clip(5)) }
         // that fails too
         let mut c = two_seconds(&app, 3);
         c.writer.break_file();
         let mode = |m| std::fs::set_permissions(app.store.path(3).join("clip.mp4"), std::fs::Permissions::from_mode(m)).unwrap();
         mode(0);
         close(&app, c, ready);
-        assert!(state(3) == (None, true) && !app.store.has_clip(3) && !app.store.delete(3).unwrap() && sent.load(Relaxed) == 2);
+        assert!(state(3) == (None, true) && !app.store.has_clip(3) && !app.store.delete(3).unwrap() && sent.load(Relaxed) == 3);
         mode(0o600);
         let store = Store::open(&app.data.join("visits")).unwrap();
         assert!(store.has_clip(3) && store.has_clip(2));

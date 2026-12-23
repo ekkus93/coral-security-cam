@@ -1,7 +1,7 @@
 //! Writes H.264 as a fragmented MP4: every chunk is playable as soon as it is
 //! on disk, so a power cut loses at most the last chunk.
 
-use crate::Result;
+use crate::{Result, settings::write_atomic};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -81,6 +81,9 @@ pub struct Mp4Writer {
     path: PathBuf,
     /// Created with the first chunk, so that there are no empty clips.
     out: Option<File>,
+    /// Syncing failed. The system reports that only once, so a later success
+    /// says nothing about what was written before.
+    unsure: bool,
     len: u64,
     size: (u16, u16),
     sets: Option<(Vec<u8>, Vec<u8>)>,
@@ -91,7 +94,7 @@ pub struct Mp4Writer {
 
 impl Mp4Writer {
     pub fn new(path: &Path, width: u16, height: u16) -> Self {
-        Self { path: path.into(), out: None, len: 0, size: (width, height), sets: None, duration_at: 0, sequence: 0, time: 0 }
+        Self { path: path.into(), out: None, unsure: false, len: 0, size: (width, height), sets: None, duration_at: 0, sequence: 0, time: 0 }
     }
 
     pub fn seconds(&self) -> f64 {
@@ -159,11 +162,19 @@ impl Mp4Writer {
     #[cfg(test)]
     pub fn break_file(&mut self) { self.out = Some(File::open("/dev/null").unwrap()) }
 
+    /// As if a sync had failed.
+    #[cfg(test)]
+    pub fn fail_sync(&mut self) { self.unsure = true }
+
     /// Makes sure that what was written so far survives a power cut.
-    pub fn sync(&self) -> Result<()> { Ok(self.out.as_ref().map_or(Ok(()), File::sync_data)?) }
+    pub fn sync(&mut self) -> Result<()> {
+        let r = self.out.as_ref().map_or(Ok(()), File::sync_data);
+        self.unsure |= r.is_err();
+        Ok(r?)
+    }
 
     /// Fills in the total length and syncs to disk. Returns seconds. If this
-    /// fails, the clip needs `repair`.
+    /// fails, the clip needs `rewrite`.
     pub fn finish(mut self) -> Result<f64> {
         if let Some(out) = &mut self.out && self.time > 0 {
             let ms = (self.time * 1000 / TIMESCALE) as u32;
@@ -171,6 +182,7 @@ impl Mp4Writer {
             out.seek(SeekFrom::Start(self.duration_at))?;
             out.write_all(&ms.to_be_bytes())?;
             out.sync_all()?;
+            if self.unsure { return Err("part of it may not have reached the disk".into()) }
         }
         Ok(self.seconds())
     }
@@ -245,6 +257,16 @@ fn moof_ticks(b: &[u8]) -> Result<u64> {
     // sizes of mfhd, traf header, tfhd, tfdt and trun header, as written above
     let samples = b.get(16 + 8 + 16 + 20 + 20..).ok_or("short moof")?;
     Ok(samples.as_chunks::<12>().0.iter().map(|s| u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))).sum())
+}
+
+/// Repairs a clip whose data may not have reached the disk, although it can
+/// still be read: writes all of it to a new file. Returns what `repair` does,
+/// and the size.
+pub fn rewrite(path: &Path) -> Result<Option<(f64, u64)>> {
+    let Some(seconds) = repair(path)? else { return Ok(None) };
+    let data = std::fs::read(path)?;
+    write_atomic(path, &data).inspect_err(|_| { let _ = std::fs::remove_file(path.with_extension("tmp")); })?;
+    Ok(Some((seconds, data.len() as u64)))
 }
 
 /// Cuts off a chunk that a power cut left half written and fills in the

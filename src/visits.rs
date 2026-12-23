@@ -49,6 +49,10 @@ impl Presence {
     }
 }
 
+/// Lists the ids of deleted visits, and how many.
+const DELETED: &str = "deleted";
+const DELETED_MAX: usize = 1000;
+
 /// Space on the disk that visits leave free.
 const KEEP_FREE: u64 = 300 << 20;
 
@@ -81,6 +85,9 @@ pub struct Store {
     pub usage: Usage,
     /// When writing last failed; `None` once it has worked again.
     trouble: Mutex<Option<Instant>>,
+    /// Ids of the last deleted visits. Not used again, so that no link or
+    /// email can lead to another visit.
+    deleted: Mutex<VecDeque<i64>>,
     free: Free,
 }
 
@@ -118,11 +125,16 @@ impl Store {
             let before = v.clone();
             if v.end.is_none() { v.end = Some(modified(&path.join("visit.json")).unwrap_or(v.id).max(v.id)) }
             // Also checks finished ones: saving the end of a clip can fail.
-            match mp4::repair(&clip) {
+            // A pending clip may only look right because the system still has it
+            // in memory.
+            let checked = if before.saving && before.end.is_some() { mp4::rewrite(&clip).map(|r| r.map(|r| r.0)) } else { mp4::repair(&clip) };
+            match checked {
                 Ok(Some(seconds)) => (v.clip_seconds, v.saving) = (Some(seconds), false),
-                // was fine once, so better not touch it
-                Ok(None) if before.finished() && before.clip_seconds.is_some() && fs::metadata(&clip).is_ok_and(|m| m.len() > 0) =>
-                    eprintln!("can't make sense of {}", clip.display()),
+                // was complete once, so it is kept for a rescue by hand
+                Ok(None) if before.finished() && fs::metadata(&clip).is_ok_and(|m| m.len() > 0) => {
+                    if before.clip_seconds.is_some() { eprintln!("can't make sense of {}, so it isn't shown", clip.display()) }
+                    v.clip_seconds = None;
+                }
                 Ok(None) => {
                     if let Err(e) = fs::remove_file(&clip) { failed(&clip, &e) }
                     (v.clip_seconds, v.saving) = (None, false);
@@ -141,7 +153,8 @@ impl Store {
             .filter_map(|c| Some((modified(&c).ok()?, fs::metadata(&c).ok()?.len()))).collect();
         let usage = Usage::open(&dir.join("usage.log"), now_ms(), clips);
         if usage.check(now_ms()).is_err() { trouble = Some(Instant::now()) }
-        Ok(Self { trouble: Mutex::new(trouble), dir: dir.into(), visits: Mutex::new(visits), changes: AtomicU64::new(0), usage, free })
+        let deleted = fs::read_to_string(dir.join(DELETED)).unwrap_or_default().lines().filter_map(|l| l.parse().ok()).collect();
+        Ok(Self { trouble: Mutex::new(trouble), deleted: Mutex::new(deleted), dir: dir.into(), visits: Mutex::new(visits), changes: AtomicU64::new(0), usage, free })
     }
 
     pub fn path(&self, id: i64) -> PathBuf { self.dir.join(id.to_string()) }
@@ -154,10 +167,11 @@ impl Store {
         self.visits.lock().unwrap().iter().rev().cloned().collect()
     }
 
-    /// Returns the visit's id, which is a new one if there already is a visit
-    /// with this start, as after the clock was set back.
+    /// Returns the visit's id, which is a new one if there already is, or was,
+    /// a visit with this start, as after the clock was set back.
     pub fn add(&self, mut visit: Visit) -> Result<i64> {
         loop {
+            if self.deleted.lock().unwrap().contains(&visit.id) { visit.id += 1; continue }
             match fs::create_dir(self.path(visit.id)) {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => visit.id += 1,
                 r => { self.note(r.map_err(Into::into))?; break }
@@ -178,6 +192,9 @@ impl Store {
     /// Remembers that something couldn't be written.
     pub fn failed(&self) { *self.trouble.lock().unwrap() = Some(Instant::now()) }
 
+    /// Video could be written, so nothing is wrong any more.
+    pub fn worked(&self) { *self.trouble.lock().unwrap() = None }
+
     fn note<T>(&self, r: Result<T>) -> Result<T> { r.inspect_err(|_| self.failed()) }
 
     /// Whether writing failed and hasn't worked since.
@@ -188,7 +205,7 @@ impl Store {
         if self.trouble.lock().unwrap().is_none_or(|t| t.elapsed() < every) { return }
         let file = self.dir.join("check");
         // as much as a visit needs without its clip
-        let r = write_atomic(&file, &[0; 256 << 10]).and_then(|_| self.usage.check(now_ms()));
+        let r = write_atomic(&file, &[0; 256 << 10]).and_then(|_| self.usage.probe(now_ms()));
         for f in [&file, &file.with_extension("tmp")] { let _ = fs::remove_file(f); }
         *self.trouble.lock().unwrap() = r.is_err().then(Instant::now);
     }
@@ -213,7 +230,14 @@ impl Store {
         fs::remove_file(self.path(id).join("visit.json"))?;
         all.remove(i);
         self.changes.fetch_add(1, Relaxed);
-        fs::remove_dir_all(self.path(id))?;
+        let removed = fs::remove_dir_all(self.path(id));
+        let mut deleted = self.deleted.lock().unwrap();
+        deleted.push_back(id);
+        if deleted.len() > DELETED_MAX { deleted.pop_front(); }
+        // now that there is space again; not worth failing for
+        let text: String = deleted.iter().map(|id| format!("{id}\n")).collect();
+        if let Err(e) = write_atomic(&self.dir.join(DELETED), text.as_bytes()) { eprintln!("can't note the deletion of visit {id}: {e}") }
+        removed?;
         Ok(true)
     }
 
@@ -556,5 +580,40 @@ mod tests {
         }
         assert!(store.could_hold(4000) && !store.could_hold(5000));
         assert_eq!(ids(&store), [1, 2]);
+    }
+
+    #[test]
+    fn a_deleted_visit_is_never_replaced() {
+        let dir = fresh("tombstone-test");
+        let store = Store::open(&dir).unwrap();
+        let add = |s: &Store| s.add(Visit { id: 5, end: Some(5), ..Default::default() }).unwrap();
+        assert_eq!(add(&store), 5);
+        assert!(store.delete(5).unwrap());
+        assert_eq!(add(&store), 6);
+        // by the cleanup, and after a restart
+        store.cleanup(0);
+        assert!(store.list().is_empty());
+        let store = Store::open(&dir).unwrap();
+        assert!(add(&store) == 7 && !store.path(5).exists());
+        // only so many are remembered
+        for id in 0..=DELETED_MAX as i64 { store.deleted.lock().unwrap().push_back(id) }
+        assert!(store.delete(7).unwrap());
+        assert!(fs::read_to_string(dir.join(DELETED)).unwrap().lines().count() >= DELETED_MAX);
+    }
+
+    #[test]
+    fn a_destroyed_clip_is_kept_but_not_shown() {
+        let dir = fresh("damaged-test");
+        let store = Store::open(&dir).unwrap();
+        let garbage: [&[u8]; 4] = [b"x", b"not a video at all", &[0; 5000], b""];
+        for (i, bytes) in garbage.iter().enumerate() {
+            let id = store.add(Visit { id: i as i64 + 1, end: Some(9), clip_seconds: Some(6.03), ..Default::default() }).unwrap();
+            fs::write(store.path(id).join("clip.mp4"), bytes).unwrap();
+        }
+        for _ in 0..3 {
+            let s = Store::open(&dir).unwrap();
+            assert!(s.list().iter().all(|v| v.clip_seconds.is_none() && v.finished() && !s.has_clip(v.id)));
+            for (i, bytes) in garbage.iter().enumerate() { assert_eq!(fs::read(s.path(i as i64 + 1).join("clip.mp4")).ok().as_deref(), (!bytes.is_empty()).then_some(*bytes)) }
+        }
     }
 }
