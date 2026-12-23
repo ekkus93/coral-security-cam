@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import { clock, type Visit } from '../src/api'
+import { api, clock, onLoggedOut, type Visit } from '../src/api'
 import { Visits } from '../src/Visits'
 import { server, type Request } from './server'
 
@@ -34,6 +34,7 @@ const wait = (seconds: number) => act(() => vi.advanceTimersByTimeAsync(seconds 
 const click = (name: string) => then(() => fireEvent.click(screen.getByRole('button', { name })))
 const shown = () => [...document.querySelectorAll('li img')].map(i => Number(i.getAttribute('src')!.split('/')[3]))
 const error = () => document.querySelector('section > .error')!.textContent
+const paths = () => requests.map(r => r.path)
 
 test('times come from the start of a visit, in the order the camera sends', async () => {
   render(<Visits />)
@@ -159,4 +160,172 @@ test('leaving the page stops the polling', async () => {
   await then(() => requests[0]!.reply([first]))
   await wait(120)
   expect(requests).toHaveLength(1)
+})
+
+describe('a request from before a new login that is refused late', () => {
+  let loggedOut: ReturnType<typeof vi.fn<() => void>>
+  beforeEach(() => { loggedOut = vi.fn(); onLoggedOut(loggedOut) })
+  const logIn = () => then(() => {
+    api('POST', 'login', {})
+    requests.at(-1)!.reply(undefined, 204)
+  })
+  const refuse = (r: Request) => then(() => r.reply({ error: 'Please log in' }, 401))
+
+  test('leaves the new session and its list alone', async () => {
+    const view = render(<Visits refresh={1} />)
+    const a = requests[0]!
+    await logIn()
+    view.rerender(<Visits refresh={2} />)
+    await then(() => requests.at(-1)!.reply([second]))
+    await refuse(a)
+    expect(loggedOut).not.toHaveBeenCalled()
+    expect(shown()).toEqual([17])
+    expect(error()).toBe('')
+  })
+
+  test('while it is still the latest, shows no error and asks again at once', async () => {
+    render(<Visits />)
+    await logIn()
+    await refuse(requests[0]!)
+    expect(loggedOut).not.toHaveBeenCalled()
+    expect(error()).toBe('')
+    expect(paths().slice(2)).toEqual(['/api/visits'])
+    await then(() => requests.at(-1)!.reply([first]))
+    expect(shown()).toEqual([911])
+  })
+
+  test('does nothing after its page was left', async () => {
+    const old = render(<Visits />)
+    const a = requests[0]!
+    old.unmount()
+    await logIn()
+    render(<Visits />)
+    await then(() => requests.at(-1)!.reply([second]))
+    await refuse(a)
+    expect(loggedOut).not.toHaveBeenCalled()
+    expect(shown()).toEqual([17])
+    expect(error()).toBe('')
+  })
+
+  test('one of the current session still ends it, once for several', async () => {
+    await logIn()
+    const view = render(<Visits refresh={1} />)
+    view.rerender(<Visits refresh={2} />)
+    const [a, b] = requests.slice(-2)
+    await refuse(b!)
+    await refuse(a!)
+    expect(loggedOut).not.toHaveBeenCalled()
+    await refuse(requests.at(-1)!)
+    expect(loggedOut).toHaveBeenCalledTimes(1)
+    expect(error()).toBe('')
+    // nothing more is asked
+    expect(paths().slice(3)).toEqual(['/api/session'])
+  })
+
+  test('a wrong password is not the end of a session', async () => {
+    await then(() => {
+      api('POST', 'login', {}).catch(() => {})
+      requests.at(-1)!.reply({ error: 'Wrong user name or password' }, 401)
+    })
+    expect(loggedOut).not.toHaveBeenCalled()
+  })
+
+  test('a password change keeps the session, so an earlier refusal still ends it', async () => {
+    render(<Visits />)
+    await then(() => {
+      api('PUT', 'password', {})
+      requests.at(-1)!.reply(undefined, 204)
+    })
+    await refuse(requests[0]!)
+    await refuse(requests.at(-1)!)
+    expect(loggedOut).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('a refusal while another tab may have logged in again', () => {
+  let loggedOut: ReturnType<typeof vi.fn<() => void>>
+  beforeEach(() => { loggedOut = vi.fn(); onLoggedOut(loggedOut) })
+  const refuse = (r: Request) => then(() => r.reply({ error: 'Please log in' }, 401))
+  const holds = () => then(() => requests.at(-1)!.reply({ user: 'someone' }))
+  const tryAgain = "That didn't go through. Please try again."
+
+  test('asks for the session, and if it holds, asks for the list again', async () => {
+    render(<Visits />)
+    await refuse(requests[0]!)
+    expect(paths()).toEqual(['/api/visits', '/api/session'])
+    await holds()
+    expect(paths()).toEqual(['/api/visits', '/api/session', '/api/visits'])
+    await then(() => requests[2]!.reply([first]))
+    expect(loggedOut).not.toHaveBeenCalled()
+    expect(shown()).toEqual([911])
+    expect(error()).toBe('')
+  })
+
+  test('refused again, waits for the timer and says so; a success starts over', async () => {
+    render(<Visits />)
+    await refuse(requests[0]!)
+    await holds()
+    await refuse(requests[2]!)
+    await holds()
+    expect(requests).toHaveLength(4)
+    expect(error()).toBe(tryAgain)
+    await wait(10)
+    expect(requests).toHaveLength(5)
+    await then(() => requests[4]!.reply([first]))
+    expect(error()).toBe('')
+    await wait(10)
+    await refuse(requests[5]!)
+    await holds()
+    expect(requests).toHaveLength(8)
+  })
+
+  test('several refusals share one question', async () => {
+    const results = ['settings', 'email', 'setup'].map(path => api('GET', path).catch(e => e.message))
+    for (const r of requests.slice(0, 3)) await refuse(r)
+    expect(paths().slice(3)).toEqual(['/api/session'])
+    await holds()
+    expect(await Promise.all(results)).toEqual([tryAgain, tryAgain, tryAgain])
+    // the next one asks anew
+    api('GET', 'settings').catch(() => {})
+    await refuse(requests[4]!)
+    expect(paths().slice(5)).toEqual(['/api/session'])
+    await holds()
+  })
+
+  test('several refusals share the end of the session', async () => {
+    const results = ['settings', 'email'].map(path => api('GET', path).catch(e => e.message))
+    for (const r of requests.slice(0, 2)) await refuse(r)
+    await refuse(requests[2]!)
+    expect(await Promise.all(results)).toEqual(['Please log in', 'Please log in'])
+    expect(loggedOut).toHaveBeenCalledTimes(1)
+    expect(requests).toHaveLength(3)
+  })
+
+  test.each([
+    ['fails on the network', () => then(() => requests[1]!.fail())],
+    ['gets no answer', () => wait(15)],
+    ['meets a broken camera', () => then(() => requests[1]!.reply({ error: unreachable }, 500))],
+  ])('stays logged in if the question %s, and the list is asked for again later', async (_, answer) => {
+    render(<Visits />)
+    await refuse(requests[0]!)
+    await answer()
+    expect(loggedOut).not.toHaveBeenCalled()
+    expect(error()).toBe(unreachable)
+    expect(requests).toHaveLength(2)
+    await wait(10)
+    expect(paths()[2]).toBe('/api/visits')
+  })
+
+  test('a question of an earlier session is not shared, and its answer changes nothing', async () => {
+    api('GET', 'settings').catch(() => {})
+    await refuse(requests[0]!)
+    await then(() => { api('POST', 'login', {}); requests.at(-1)!.reply(undefined, 204) })
+    api('GET', 'email').catch(() => {})
+    await refuse(requests.at(-1)!)
+    expect(paths().slice(3)).toEqual(['/api/email', '/api/session'])
+    await refuse(requests[1]!)
+    expect(loggedOut).not.toHaveBeenCalled()
+    await refuse(requests[4]!)
+    expect(loggedOut).toHaveBeenCalledTimes(1)
+  })
 })

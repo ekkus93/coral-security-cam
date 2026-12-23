@@ -1,6 +1,6 @@
 import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ApiError, api, message, onLoggedOut, type Status } from './api'
+import { ApiError, api, message, onLoggedOut, sameSession, type Status } from './api'
 import { Live } from './Live'
 import { SetupPage } from './Setup'
 import { SettingsPage } from './Settings'
@@ -79,7 +79,11 @@ function Camera() {
         <Mark />
         <span className="title">Room camera</span>
         <ThemeButton />
-        <button className="destination" onClick={() => api('POST', 'logout').then(() => location.reload(), e => alert(message(e)))}>
+        <button className="destination" onClick={() => {
+          // a failure that arrives after another login or logout no longer matters
+          const current = sameSession()
+          api('POST', 'logout').then(() => location.reload(), e => { if (current()) alert(message(e)) })
+        }}>
           <span className="pill"><Icon name="logout" /></span>Log out
         </button>
       </header>
@@ -100,7 +104,13 @@ function Camera() {
 
 function App() {
   const [state, setState] = useState<'loading' | 'in' | 'out' | 'offline'>('loading')
-  const check = () => api('GET', 'session').then(() => setState('in'), e => setState(e instanceof ApiError && e.status === 401 ? 'out' : 'offline'))
+  const check = () => {
+    // an answer that arrives after a login or a logout is out of date
+    const current = sameSession()
+    api('GET', 'session').then(() => { if (current()) setState('in') }, e => {
+      if (current()) setState(e instanceof ApiError && e.status === 401 ? 'out' : 'offline')
+    })
+  }
   useEffect(() => { onLoggedOut(() => setState('out')); check() }, [])
   if (state === 'loading') return null
   if (state === 'offline') return (

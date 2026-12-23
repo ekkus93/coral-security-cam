@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Icon } from './Icon'
-import { api, clock, day, message, people, span, type Visit } from './api'
+import { ApiError, api, clock, day, message, people, span, type Visit } from './api'
 import { newest } from './newest'
 
 function Player({ visit, close, deleted }: { visit: Visit; close: () => void; deleted: () => void }) {
@@ -48,10 +48,18 @@ export function Visits({ refresh }: { refresh?: number }) {
   const [open, setOpen] = useState<number>()
   const [error, setError] = useState('')
   const [replies] = useState(newest)
+  const retried = useRef(false)
   const load = useCallback(() => {
     const current = replies.ask()
     // gives up after a minute, so that a lost request can't hold back the timer for ever
-    api<Visit[]>('GET', 'visits', undefined, 60_000).then(v => { if (current()) { setVisits(v); setError('') } }, e => { if (current()) setError(message(e)) })
+    api<Visit[]>('GET', 'visits', undefined, 60_000).then(v => { if (current()) { setVisits(v); setError(''); retried.current = false } }, e => {
+      if (!current()) return
+      const refused = e instanceof ApiError && e.status === 401
+      // the login page follows
+      if (refused && !e.obsolete) return
+      // the list may be old, so asks again at once, but only once until a reply succeeds
+      if (refused && !retried.current) { retried.current = true; load() } else setError(message(e))
+    })
   }, [replies])
   // `refresh` changes with the list and asks at once; the timer is for a lost connection
   // and waits for a slow reply, which a new request would make too old

@@ -39,17 +39,40 @@ export type SetupState =
   | { phase: 'walk'; end: number }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string) { super(message) }
+  /** `obsolete`: refused, but not because of the login there is now. */
+  constructor(readonly status: number, message: string, readonly obsolete = false) { super(message) }
 }
 
 let loggedOut = () => {}
 /** Called whenever the camera says the session is over. */
 export const onLoggedOut = (f: () => void) => { loggedOut = f }
 
+/** Grows with every login and whenever the session ends. */
+let session = 0
+/** Gives a function that tells whether no session has started or ended since. */
+export function sameSession() {
+  const mine = session
+  return () => mine === session
+}
+
 const unreachable = "Can't reach the camera"
+
+/** The question whether the login still holds, while it is out. */
+let asking: { current: () => boolean; answer: Promise<unknown> } | undefined
+/** Fails if the camera says no, or nothing. Refusals of one session share one question. */
+function confirmLogin() {
+  if (asking?.current()) return asking.answer
+  const mine = {
+    current: sameSession(),
+    answer: api('GET', 'session', undefined, 15_000).finally(() => { if (asking === mine) asking = undefined }),
+  }
+  asking = mine
+  return mine.answer
+}
 
 /** `timeout` in ms gives up on an answer that doesn't come. */
 export async function api<T = void>(method: string, path: string, body?: unknown, timeout?: number): Promise<T> {
+  const current = sameSession()
   let res: Response
   try {
     res = await fetch('/api/' + path, {
@@ -61,8 +84,18 @@ export async function api<T = void>(method: string, path: string, body?: unknown
   } catch {
     throw new ApiError(0, unreachable)
   }
+  // the camera keeps the login when the password changes, so only these two count
+  if (res.ok && (path === 'login' || path === 'logout')) session++
   if (!res.ok) {
-    if (res.status === 401 && path !== 'login') loggedOut()
+    if (res.status === 401 && path !== 'login') {
+      if (path === 'session' && current()) { session++; loggedOut() }
+      else {
+        // another tab may have logged in again, which replaces the cookie of all tabs: ask first.
+        // A late refusal of an earlier session says nothing about this one.
+        if (current()) await confirmLogin()
+        throw new ApiError(401, "That didn't go through. Please try again.", true)
+      }
+    }
     const text = await res.text()
     let message = text
     try { message = (JSON.parse(text) as { error: string }).error } catch { /* plain text */ }
