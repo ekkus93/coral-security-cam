@@ -334,7 +334,7 @@ mod tests {
         u.settle(t, 0);
         assert_eq!((u.recent(2000), again()), (80, 80), "not a byte of it, also after a restart");
         // nothing more is written until the log is right
-        assert!(u.add(1004, 1).is_err() && u.probe(1004).is_err() && u.check(1004).is_err());
+        assert!(u.check(1004).is_err() && u.add(1004, 1).is_err() && u.probe(1004).is_err());
         u.fail_sync.store(false, std::sync::atomic::Ordering::Relaxed);
         fs::remove_dir(path.with_extension("tmp")).unwrap();
         u.check(1004).unwrap();
