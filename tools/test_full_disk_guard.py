@@ -1,60 +1,62 @@
 #!/usr/bin/env python3
-"""Tests that scripts/test-full-disk.sh never starts its test, which fills the
-disk, unless the small disk is there: python3 tools/test_full_disk_guard.py"""
+"""Tests that scripts/test-full-disk.sh starts its test, which fills a disk, only
+in a new namespace, and fails if it didn't run: python3 tools/test_full_disk_guard.py"""
 import os, shutil, subprocess, tempfile, unittest
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../scripts/test-full-disk.sh')
-MOUNT = shutil.which('mount')
+NAMESPACES = ('user', 'mnt')
+TEST = 'test --locked --lib -- --ignored --exact pipeline::tests::works_on_a_full_disk'
+PASSED = 'echo "test result: ok. 1 passed; 0 failed; 0 ignored;"'
 
 class Guard(unittest.TestCase):
-    def run_it(self, mount, prepare=lambda d: None):
-        """Runs a copy with a stand-in for cargo that only notes its arguments and what it is handed."""
+    def run_it(self, test=PASSED, unshare=None, env={}):
+        """Runs a copy with a stand-in for cargo, which notes its arguments and namespaces and
+        does `test` in place of the test. `unshare` stands in for that command; '' removes it."""
         with tempfile.TemporaryDirectory() as d:
-            d = os.path.realpath(d)
             os.makedirs(f'{d}/scripts'); os.makedirs(f'{d}/bin')
-            prepare(d)
             shutil.copy(SCRIPT, f'{d}/scripts/')
-            cargo = f'''echo "$@" >> {d}/calls
-                if [[ "$*" == *works_on_a_full_disk* ]]; then
-                    printf '%s\\n' "$SMALL_DISK" "$(readlink "/proc/self/fd/$SMALL_DISK_FD")" "$(findmnt -nro SOURCE -M "$SMALL_DISK")" "$SMALL_DISK_TOKEN" > {d}/handoff
-                fi'''
-            for name, text in (('cargo', cargo), ('mount', mount)):
+            # nothing else is on the PATH, so that unshare can be missing
+            for name in ('bash', 'dirname', 'grep', 'readlink', 'true', 'unshare'):
+                if name != 'unshare' or unshare is None: os.symlink(shutil.which(name), f'{d}/bin/{name}')
+            cargo = f'''echo "$(readlink /proc/self/ns/user) $(readlink /proc/self/ns/mnt) $*" >> {d}/calls
+                if [[ "$*" != *--no-run* ]]; then {test}; fi'''
+            for name, text in (('cargo', cargo), ('unshare', unshare)):
+                if not text: continue
                 with open(f'{d}/bin/{name}', 'w') as f: f.write(f'#!/bin/bash\n{text}\n')
                 os.chmod(f'{d}/bin/{name}', 0o755)
-            r = subprocess.run(['bash', f'{d}/scripts/test-full-disk.sh'], env=dict(os.environ, PATH=f'{d}/bin:{os.environ["PATH"]}'), capture_output=True, text=True)
-            with open(f'{d}/calls') as f: calls = f.read()
-            self.assertEqual(os.listdir(f'{d}/tmp'), [], 'tidied up')
-            self.handoff = None
-            if os.path.exists(f'{d}/handoff'):
-                with open(f'{d}/handoff') as f: self.handoff = f.read().splitlines()
-            self.stderr = r.stderr
-            return r.returncode, 'works_on_a_full_disk' in calls
+            r = subprocess.run([shutil.which('bash'), f'{d}/scripts/test-full-disk.sh'], env=dict(os.environ, **env, PATH=f'{d}/bin'), capture_output=True, text=True)
+            with open(f'{d}/calls') as f: calls = [line.split(maxsplit=2) for line in f.read().splitlines()]
+        self.assertEqual(calls[0][2], 'test --locked --lib --no-run')
+        outside = [os.readlink(f'/proc/self/ns/{n}') for n in NAMESPACES]
+        for *inside, args in calls[1:]:
+            self.assertEqual(args, TEST)
+            for new, old in zip(inside, outside): self.assertNotEqual(new, old, 'not in a new namespace')
+        self.stderr = r.stderr
+        return r.returncode, len(calls) - 1
 
-    def test_hands_over_the_new_disk(self):
-        tokens = set()
-        for _ in range(2):
-            self.assertEqual(self.run_it(f'exec {MOUNT} "$@"'), (0, True), self.stderr)
-            path, opened, source, token = self.handoff
-            self.assertEqual((opened, source), (path, f'small-{token}'))
-            self.assertRegex(token, '^[0-9a-f]{32}$')
-            tokens.add(token)
-        self.assertEqual(len(tokens), 2, 'a new one each time')
+    def test_runs_in_a_new_namespace(self):
+        self.assertEqual(self.run_it(), (0, 1), self.stderr)
 
-    def test_refuses_anything_else(self):
-        # the last two arguments: the name of the mount and where it goes
-        new = f'{MOUNT} -t tmpfs -o mode=700,noatime'
-        for mount in ('exit 1', 'exit 0', f'exec {new},size=4m "${{@: -2}}"', f'exec {new} "${{@: -2}}"', f'exec {MOUNT} --bind /usr "${{@: -1}}"',
-                      # used before, seen by others, or only a part of the right one
-                      f'{MOUNT} "$@" && touch "${{@: -1}}/file"', f'{MOUNT} "$@" && {MOUNT} --make-shared "${{@: -1}}"',
-                      f'{MOUNT} "$@" && mkdir "${{@: -1}}/in" && {MOUNT} --bind "${{@: -1}}/in" "${{@: -1}}"'):
-            code, started = self.run_it(mount)
-            self.assertTrue(code != 0 and not started, mount)
+    def test_takes_nothing_from_the_environment(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(SMALL_DISK=d, SMALL_DISK_FD='1', SMALL_DISK_TOKEN='0' * 32, namespace='env', disk=d, out=PASSED)
+            self.assertEqual(self.run_it(env=env), (0, 1), self.stderr)
+            self.assertEqual(self.run_it(test='true', env=env), (1, 1), self.stderr)
+            self.assertEqual(os.listdir(d), [])
 
-    def test_refuses_a_link_on_the_way(self):
-        def linked(d):
-            os.mkdir(f'{d}/elsewhere'); os.symlink('elsewhere', f'{d}/tmp')
-        code, started = self.run_it(f'exec {MOUNT} "$@"', linked)
-        self.assertTrue(code != 0 and not started)
-        self.assertIn('a link on the way', self.stderr)
+    def test_needs_unshare(self):
+        # missing, failing, or doing nothing
+        for unshare in ('', 'exit 1', 'exit 0'):
+            code, started = self.run_it(unshare=unshare)
+            self.assertTrue(code != 0 and started == 0, unshare)
+        self.run_it(unshare='exit 1')
+        self.assertIn('unprivileged user namespaces', self.stderr)
+
+    def test_fails_unless_the_test_passed(self):
+        # no test of that name, left out, or failed
+        none = 'echo "test result: ok. 0 passed; 0 failed; 0 ignored;"'
+        for test in (none, none.replace('0 ignored', '1 ignored'), 'true', f'{PASSED}; exit 101'):
+            code, started = self.run_it(test=test)
+            self.assertTrue(code != 0 and started == 1, test)
 
 if __name__ == '__main__': unittest.main()

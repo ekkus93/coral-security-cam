@@ -1629,9 +1629,8 @@ mod tests {
     fn works_on_a_full_disk() {
         use std::{cell::Cell, os::fd::AsRawFd};
         use crate::small_disk::{self, SIZE};
-        // the disk made by scripts/test-full-disk.sh; nothing is written until this is sure
-        let var = |name| std::env::var(name).ok();
-        let disk = small_disk::claim(var("SMALL_DISK").as_deref(), var("SMALL_DISK_FD").as_deref(), var("SMALL_DISK_TOKEN").as_deref()).unwrap_or_else(|why| panic!("{why}"));
+        // a disk of its own; nothing is written unless it gets one
+        let disk = small_disk::new().unwrap_or_else(|why| panic!("{why}"));
         let data = PathBuf::from(format!("/proc/self/fd/{}", disk.as_raw_fd()));
         // pretends to have space, so that writing itself fails
         let open = || { let mut a = App::open(data.clone()).unwrap(); a.store = Store::with_free(&data.join("visits"), Box::new(|_| Ok(1 << 40))).unwrap(); a };

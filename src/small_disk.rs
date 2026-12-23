@@ -1,54 +1,61 @@
-//! What the full-disk test may fill: only the file system that
-//! scripts/test-full-disk.sh made in memory for this very run, and no further
-//! than a ceiling.
-use std::{fs::{self, File, Permissions}, io, os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}}, path::Path};
+//! What the full-disk test may fill: only a file system in memory that it makes
+//! for itself, and no further than a ceiling.
+use std::{ffi::{CStr, CString}, fs::{self, File}, io, os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::fs::MetadataExt}, path::Path, ptr};
 
 pub const SIZE: u64 = 8 << 20;
 
-/// Takes over the disk that the script hands on: where it is, a descriptor open
-/// on it, and the token in the name of its mount. It works once per mount, and
-/// nothing is changed unless everything is right. What is checked is what is
-/// open, so use what this returns through `/proc/self/fd`: another directory
-/// with the same name later on changes nothing then.
-pub fn claim(dir: Option<&str>, fd: Option<&str>, token: Option<&str>) -> Result<File, &'static str> {
-    let (Some(dir), Some(fd), Some(token)) = (dir, fd, token) else { return Err("nothing was handed over: use scripts/test-full-disk.sh") };
-    let fd: u32 = fd.parse().ok().filter(|&n| n > 2).ok_or("not a descriptor")?;
-    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("not a token") }
-    // opened anew, which stays on the same mount, so that it can be locked
-    let f = File::options().read(true).custom_flags(libc::O_DIRECTORY).open(format!("/proc/self/fd/{fd}")).map_err(|_| "no directory is open there")?;
-    // only one at a time gets to look at the mark set below
-    f.try_lock().map_err(|_| "in use already")?;
-    let own = f.as_raw_fd();
+/// A new, empty tmpfs of SIZE that is attached to no directory: it is not in the
+/// mount table, the way in is this process's `/proc/self/fd`, and it is gone once
+/// what is returned is closed. Nothing is taken from outside, so there is nothing
+/// to point elsewhere. Don't resolve such a path to a name (`canonicalize`): it
+/// would be one on the real disk. Only the namespace that
+/// scripts/test-full-disk.sh makes (or root) may do this.
+pub fn new() -> Result<File, String> { made(SIZE) }
+
+/// Mounts and checks; only the tests ask for another size than SIZE.
+fn made(size: u64) -> Result<File, String> {
+    let disk = mount(size).map_err(|e| format!("no disk can be made, use scripts/test-full-disk.sh: {e}"))?;
+    check(&disk, &[".", "/", "/tmp"].map(Path::new))?;
+    Ok(disk)
+}
+
+fn mount(size: u64) -> io::Result<File> {
+    fn done(result: libc::c_long) -> io::Result<libc::c_long> {
+        if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
+    }
+    // SAFETY: only for a system call that has just returned a new descriptor.
+    let owned = |result| done(result).map(|fd| File::from(unsafe { OwnedFd::from_raw_fd(fd as i32) }));
+    // SAFETY: the name ends in zero.
+    let fs = owned(unsafe { libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), libc::FSOPEN_CLOEXEC) })?;
+    let config = |command: libc::c_uint, key: Option<&CStr>, value: Option<&CStr>| {
+        let [key, value] = [key, value].map(|s| s.map_or(ptr::null(), CStr::as_ptr));
+        // SAFETY: the strings end in zero and outlive the call.
+        done(unsafe { libc::syscall(libc::SYS_fsconfig, fs.as_raw_fd(), command, key, value, 0) })
+    };
+    config(libc::FSCONFIG_SET_STRING, Some(c"size"), Some(&CString::new(size.to_string())?))?;
+    config(libc::FSCONFIG_SET_STRING, Some(c"mode"), Some(c"0700"))?;
+    config(libc::FSCONFIG_CMD_CREATE, None, None)?;
+    // SAFETY: takes no pointers.
+    owned(unsafe { libc::syscall(libc::SYS_fsmount, fs.as_raw_fd(), libc::FSMOUNT_CLOEXEC, 0) })
+}
+
+/// Looks at what is open, before anything is written there: a tmpfs of SIZE,
+/// empty, and none of the file systems that `others` are on.
+fn check(disk: &File, others: &[&Path]) -> Result<(), &'static str> {
     // SAFETY: fstatfs fills the struct on success.
     let fs = unsafe {
         let mut s: libc::statfs = std::mem::zeroed();
-        if libc::fstatfs(own, &mut s) != 0 { return Err("unknown file system") }
+        if libc::fstatfs(disk.as_raw_fd(), &mut s) != 0 { return Err("unknown file system") }
         s
     };
     if fs.f_type as i64 != 0x0102_1994 { return Err("not a tmpfs") }
     if fs.f_blocks as u64 * fs.f_bsize as u64 != SIZE { return Err("not of the expected size") }
-    let info = fs::read_to_string(format!("/proc/self/fdinfo/{own}")).map_err(|_| "unknown mount")?;
-    let id = info.lines().find_map(|l| l.strip_prefix("mnt_id:")).ok_or("unknown mount")?.trim();
-    // number, parent, device, root in it, where it is, options, tags, "-", type, name
-    let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|_| "unknown mount")?;
-    let mounts: Vec<Vec<&str>> = mounts.lines().map(|l| l.split(' ').collect()).collect();
-    let m = mounts.iter().find(|m| m[0] == id).ok_or("unknown mount")?;
-    if m.get(6) != Some(&"-") { return Err("others can see this mount") }
-    if m.get(8) != Some(&format!("small-{token}").as_str()) { return Err("not the mount made for this run") }
-    let place = fs::read_link(format!("/proc/self/fd/{own}")).map_err(|_| "unknown place")?;
-    if m[3] != "/" || Path::new(m[4]) != place { return Err("only a part of a mount") }
-    if mounts.iter().filter(|o| o[2] == m[2]).count() != 1 { return Err("mounted more than once") }
-    // a link on the way there, or something else put there since it was opened
-    let opened = f.metadata().map_err(|_| "unknown directory")?;
-    let there = fs::symlink_metadata(dir).map_err(|_| "nothing there")?;
-    if Path::new(dir) != place || (there.dev(), there.ino()) != (opened.dev(), opened.ino()) { return Err("not what is at that place") }
-    if fs::read_dir(format!("/proc/self/fd/{own}")).map_err(|_| "unreadable")?.next().is_some() { return Err("not empty") }
-    // As mounted, all three times are the same. Adding or removing anything
-    // moves two of them, and the mark below survives emptying it again.
-    let times = [(opened.atime(), opened.atime_nsec()), (opened.mtime(), opened.mtime_nsec()), (opened.ctime(), opened.ctime_nsec())];
-    if opened.mode() & 0o7777 != 0o700 || times != [times[0]; 3] { return Err("used before") }
-    f.set_permissions(Permissions::from_mode(0o750)).map_err(|_| "can't be marked as used")?;
-    Ok(f)
+    if fs::read_dir(format!("/proc/self/fd/{}", disk.as_raw_fd())).map_err(|_| "unreadable")?.next().is_some() { return Err("not empty") }
+    let device = disk.metadata().map_err(|_| "unknown device")?.dev();
+    for other in others {
+        if fs::metadata(other).map_err(|_| "unknown device")?.dev() == device { return Err("not a disk of its own") }
+    }
+    Ok(())
 }
 
 /// Made-up video for one chunk, only if it fits under what is left of the ceiling.
@@ -78,154 +85,79 @@ pub fn fill(to: &mut impl io::Write, ceiling: u64) -> (u64, Option<io::ErrorKind
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::fs::symlink, path::PathBuf, process::Command, time::Duration};
-
-    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
-
-    fn open(dir: &Path) -> (File, String) {
-        let f = File::open(dir).unwrap();
-        let fd = f.as_raw_fd().to_string();
-        (f, fd)
-    }
+    use std::{os::unix::fs::PermissionsExt, process::Command};
 
     #[test]
-    fn refuses_a_missing_or_malformed_handoff() {
-        let dir = crate::test_dir();
-        let (_f, fd) = open(&dir);
-        let (d, fd, t) = (dir.to_str(), Some(fd.as_str()), Some(TOKEN));
-        for (dir, fd, token) in [(None, fd, t), (d, None, t), (d, fd, None)] { assert!(claim(dir, fd, token).unwrap_err().starts_with("nothing was handed over")) }
-        for fd in ["", "x", "-1", "0", "2", "3.5", "/"] { assert_eq!(claim(d, Some(fd), t).unwrap_err(), "not a descriptor", "{fd}") }
-        for token in ["", "0123", &TOKEN[1..], &format!("{TOKEN}0"), &"g".repeat(32)] { assert_eq!(claim(d, fd, Some(token)).unwrap_err(), "not a token", "{token}") }
-        assert_eq!(claim(d, Some("999999"), t).unwrap_err(), "no directory is open there");
-        let file = File::open(file!()).unwrap();
-        assert_eq!(claim(d, Some(&file.as_raw_fd().to_string()), t).unwrap_err(), "no directory is open there");
-        // real directories, which must never be filled
-        for dir in [&*dir, "/".as_ref(), "/proc".as_ref()] {
-            let (_f, fd) = open(dir);
-            assert_eq!(claim(dir.to_str(), Some(&fd), t).unwrap_err(), "not a tmpfs", "{}", dir.display());
+    fn refuses_what_is_not_a_new_disk() {
+        // real directories, which must never be filled; they are only looked at
+        for dir in [&*crate::test_dir(), "/".as_ref(), "/proc".as_ref()] {
+            assert_eq!(check(&File::open(dir).unwrap(), &[]), Err("not a tmpfs"), "{}", dir.display());
         }
     }
 
     #[test]
     fn the_full_disk_test_cannot_be_started_directly() {
-        let mut run = Command::new(std::env::current_exe().unwrap());
-        run.args(["--exact", "pipeline::tests::works_on_a_full_disk", "--ignored"]);
-        for name in ["SMALL_DISK", "SMALL_DISK_FD", "SMALL_DISK_TOKEN"] { run.env_remove(name); }
-        let out = run.output().unwrap();
-        let said = String::from_utf8_lossy(&out.stdout);
-        assert!(!out.status.success() && said.contains("nothing was handed over"), "{said}");
-    }
-
-    /// Runs `on_mounts` where it may mount things that nobody else sees.
-    #[test]
-    fn refuses_other_mounts() {
-        let namespace = ["--map-root-user", "--mount", "--propagation", "private"];
-        if !Command::new("unshare").args(namespace).arg("true").status().is_ok_and(|s| s.success()) {
-            eprintln!("skipped: no private mounts here, so scripts/test-full-disk.sh can't run either");
+        // as root, or inside a namespace already, it would get a disk of its own and run
+        if new().is_ok() {
+            eprintln!("skipped: disks can be made here");
             return
         }
-        let base = crate::test_dir().join(format!("mounts-{}", std::process::id()));
-        fs::create_dir(&base).unwrap();
-        let out = Command::new("unshare").args(namespace).arg(std::env::current_exe().unwrap())
-            .args(["--exact", "small_disk::tests::on_mounts", "--ignored"]).env("MOUNTS_IN", &base).output().unwrap();
-        // the mounts went with the namespace
-        fs::remove_dir_all(&base).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pipeline::tests::works_on_a_full_disk", "--ignored"]).output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && said.contains("no disk can be made") && said.contains("Operation not permitted"), "{said}");
     }
 
-    fn mount(args: &[&str], from: &str, to: &Path) {
-        assert!(Command::new("mount").args(args).arg(from).arg(to).status().unwrap().success(), "mount {args:?}");
+    /// Runs `in_a_namespace` where disks can be made.
+    #[test]
+    fn makes_private_disks() {
+        let namespace = ["--map-root-user", "--mount", "--propagation", "private"];
+        if !Command::new("unshare").args(namespace).arg("true").status().is_ok_and(|s| s.success()) {
+            eprintln!("skipped: no namespaces here, so scripts/test-full-disk.sh can't run either");
+            return
+        }
+        let out = Command::new("unshare").args(namespace).arg(std::env::current_exe().unwrap())
+            .args(["--exact", "small_disk::tests::in_a_namespace", "--ignored", "--nocapture"]).env("IN_NAMESPACE", "1").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("looked at the disks"), "{said}{}", String::from_utf8_lossy(&out.stderr));
     }
 
-    /// A new directory with a new mount on it, as the script makes it.
-    fn disk(base: &Path, name: &str, options: &str) -> PathBuf {
-        let dir = base.join(name);
-        fs::create_dir(&dir).unwrap();
-        mount(&["-t", "tmpfs", "-o", options], &format!("small-{TOKEN}"), &dir);
-        dir
-    }
-
-    /// Why it is refused, having checked that nothing was touched.
-    fn refused(dir: &Path, handed: &str) -> &'static str {
-        let look = || {
-            let m = fs::metadata(format!("/proc/self/fd/{handed}")).unwrap();
-            (m.mode(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), fs::read_dir(format!("/proc/self/fd/{handed}")).unwrap().count())
-        };
-        let before = look();
-        let why = claim(dir.to_str(), Some(handed), Some(TOKEN)).unwrap_err();
-        assert_eq!(look(), before, "{why}");
-        why
-    }
-
+    /// Alone in its process, so nothing else opens a descriptor in between.
     #[test]
     #[ignore]
-    fn on_mounts() {
-        // only from refuses_other_mounts
-        let Some(base) = std::env::var_os("MOUNTS_IN") else { return };
-        let base = fs::canonicalize(base).unwrap();
-        const NEW: &str = "size=8m,mode=700,noatime";
-        // the right one, once
-        let right = disk(&base, "right", NEW);
-        let (_f, fd) = open(&right);
-        let other = "f".repeat(32);
-        assert_eq!(claim(right.to_str(), Some(&fd), Some(&other)).unwrap_err(), "not the mount made for this run");
-        let claimed = claim(right.to_str(), Some(&fd), Some(TOKEN)).unwrap();
-        assert_eq!(refused(&right, &fd), "in use already");
-        drop(claimed);
-        assert_eq!(refused(&right, &fd), "used before");
-
-        let case = |name, options| { let dir = disk(&base, name, options); let (f, fd) = open(&dir); (dir, f, fd) };
-        // emptied again, which shows in its times, or marked
-        let (dir, _f, fd) = case("emptied", NEW);
-        std::thread::sleep(Duration::from_millis(50));
-        fs::write(dir.join("file"), "x").unwrap();
-        assert_eq!(refused(&dir, &fd), "not empty");
-        fs::remove_file(dir.join("file")).unwrap();
-        assert_eq!(refused(&dir, &fd), "used before");
-        let (dir, _f, fd) = case("marked", "size=8m,mode=750,noatime");
-        assert_eq!(refused(&dir, &fd), "used before");
-        for (name, options) in [("small", "size=4m,mode=700"), ("large", "size=16m,mode=700"), ("unlimited", "mode=700")] {
-            let (dir, _f, fd) = case(name, options);
-            assert_eq!(refused(&dir, &fd), "not of the expected size", "{name}");
+    fn in_a_namespace() {
+        // only from makes_private_disks
+        if std::env::var_os("IN_NAMESPACE").is_none() { return }
+        let mounts = || fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let before = mounts();
+        let [a, b] = [new().unwrap(), new().unwrap()];
+        let path = |disk: &File| format!("/proc/self/fd/{}", disk.as_raw_fd());
+        let [in_a, in_b] = [&a, &b].map(path);
+        let (on_a, on_b) = (a.metadata().unwrap(), b.metadata().unwrap());
+        assert_ne!(on_a.dev(), on_b.dev());
+        assert_eq!(fs::metadata(&in_a).unwrap().permissions().mode() & 0o7777, 0o700);
+        // attached nowhere
+        assert_eq!(mounts(), before);
+        for dev in [on_a.dev(), on_b.dev()] {
+            let number = format!(" {}:{} ", libc::major(dev), libc::minor(dev));
+            assert!(!before.contains(&number), "{number}");
         }
-        let dir = base.join("ramfs");
-        fs::create_dir(&dir).unwrap();
-        mount(&["-t", "ramfs"], &format!("small-{TOKEN}"), &dir);
-        let (_f, fd) = open(&dir);
-        assert_eq!(refused(&dir, &fd), "not a tmpfs");
+        // programs started from here don't get it
+        assert!(!Command::new("test").args(["-e", &in_a]).status().unwrap().success());
+        // usable as a directory, and nothing of one is on the other
+        fs::write(format!("{in_a}/new"), "x").unwrap();
+        fs::rename(format!("{in_a}/new"), format!("{in_a}/file")).unwrap();
+        assert_eq!(fs::read_dir(&in_b).unwrap().count(), 0);
 
-        let (dir, _f, fd) = case("shared", NEW);
-        mount(&["--make-shared"], "none", &dir);
-        assert_eq!(refused(&dir, &fd), "others can see this mount");
+        assert_eq!(check(&a, &[]), Err("not empty"));
+        assert_eq!(check(&b, &[Path::new(&in_b)]), Err("not a disk of its own"));
+        assert_eq!(check(&b, &[Path::new("/nowhere")]), Err("unknown device"));
+        // smaller, larger and without a limit
+        for size in [SIZE / 2, SIZE * 2, 0] { assert_eq!(made(size).unwrap_err(), "not of the expected size", "{size}") }
 
-        // a directory on it
-        let (dir, _f, _) = case("parent", NEW);
-        fs::create_dir(dir.join("in")).unwrap();
-        let (_in, fd) = open(&dir.join("in"));
-        assert_eq!(refused(&dir.join("in"), &fd), "only a part of a mount");
-        // such a directory mounted by itself
-        let part = base.join("part");
-        fs::create_dir(&part).unwrap();
-        mount(&["--bind"], dir.join("in").to_str().unwrap(), &part);
-        assert!(Command::new("umount").arg("-l").arg(&dir).status().unwrap().success());
-        let (_part, fd) = open(&part);
-        assert_eq!(refused(&part, &fd), "only a part of a mount");
-
-        let (dir, _f, fd) = case("twice", NEW);
-        let again = base.join("again");
-        fs::create_dir(&again).unwrap();
-        mount(&["--bind"], dir.to_str().unwrap(), &again);
-        assert_eq!(refused(&dir, &fd), "mounted more than once");
-
-        // a link to it, or on the way to it
-        let (dir, _f, fd) = case("linked", NEW);
-        symlink(&dir, base.join("link")).unwrap();
-        symlink(&base, base.join("way")).unwrap();
-        for path in [base.join("link"), base.join("way/linked")] { assert_eq!(refused(&path, &fd), "not what is at that place", "{}", path.display()) }
-        // something else put there, the same size and name
-        mount(&["-t", "tmpfs", "-o", NEW], &format!("small-{TOKEN}"), &dir);
-        assert_eq!(refused(&dir, &fd), "not what is at that place");
+        drop(a);
+        assert_eq!(fs::metadata(&in_a).unwrap_err().kind(), io::ErrorKind::NotFound);
+        println!("looked at the disks");
     }
 
     /// Takes what it is told to, and notes what it was asked to take.
