@@ -161,11 +161,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/events", get(events))
         .route("/api/live.mjpg", get(live))
-        .route("/api/visits", get(|State(w): Shared| async move { Json(w.app.store.list()) }))
+        .route("/api/visits", get(|w: Shared| apart(w, |app| app.store.list())))
         .route("/api/visits/{id}", axum::routing::delete(delete_visit))
         .route("/api/visits/{id}/{file}", get(visit_file))
-        .route("/api/settings", get(|State(w): Shared| async move { Json(w.app.settings.read().unwrap().clone()) }).put(save_settings))
-        .route("/api/email", get(|State(w): Shared| async move { Json(w.app.mail.view()) }).put(save_email))
+        .route("/api/settings", get(|w: Shared| apart(w, |app| app.settings.read().unwrap().clone())).put(save_settings))
+        .route("/api/email", get(|w: Shared| apart(w, |app| app.mail.view())).put(save_email))
         .route("/api/setup", get(|State(w): Shared| async move { Json(w.app.setup.lock().unwrap().clone()) }).post(change_setup))
         .route("/api/email/test", post(test_email))
         .route_layer(middleware::from_fn_with_state(web.clone(), require_login));
@@ -176,6 +176,12 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(middleware::from_fn(protect))
         .layer(DefaultBodyLimit::max(64 << 10))
         .with_state(web)
+}
+
+/// Answers with what may have to wait for the disk. Meanwhile live pictures
+/// and events go on.
+async fn apart<T: Send + 'static>(State(web): Shared, f: fn(&App) -> T) -> Api<Json<T>> {
+    tokio::task::spawn_blocking(move || Json(f(&web.app))).await.map_err(internal)
 }
 
 /// Security headers, and no changes on behalf of other websites.
@@ -333,10 +339,12 @@ async fn save_settings(State(web): Shared, Json(body): Json<serde_json::Value>) 
 enum SetupAction { Learn { minutes: u32, keep: bool }, Walk, Stop }
 
 async fn change_setup(State(web): Shared, Json(action): Json<SetupAction>) -> Api<Json<Setup>> {
+    // these may be locked while a change is being saved
+    let ignored = if matches!(action, SetupAction::Learn { keep: true, .. }) { apart(State(web.clone()), |app| app.settings.read().unwrap().ignore.clone()).await?.0 } else { vec![] };
     let new = match action {
-        SetupAction::Learn { minutes, keep } => {
+        SetupAction::Learn { minutes, .. } => {
             if !(1..=30).contains(&minutes) { return Err(ApiError(StatusCode::BAD_REQUEST, "Choose 1 to 30 minutes".into())) }
-            Setup::learn(now_ms(), minutes, if keep { web.app.settings.read().unwrap().ignore.clone() } else { vec![] })
+            Setup::learn(now_ms(), minutes, ignored)
         }
         SetupAction::Walk => Setup::walk(now_ms()),
         SetupAction::Stop => Setup::Idle,
@@ -363,7 +371,7 @@ async fn save_email(State(web): Shared, Json(body): Json<serde_json::Value>) -> 
     if !saved {
         return Err(ApiError(StatusCode::CONFLICT, "Not saved: the email settings were changed elsewhere, such as in another tab. Reload the page to see them, then make your change again.".into()));
     }
-    Ok(Json(web.app.mail.view()))
+    apart(State(web), |app| app.mail.view()).await
 }
 
 async fn test_email(State(web): Shared) -> Api<StatusCode> {

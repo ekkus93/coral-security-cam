@@ -1,5 +1,7 @@
 //! Camera -> detection, live JPEGs and clips. Runs on its own threads:
-//! capture, detection, live view, recorder, two encoders and the clip writer.
+//! capture, detection, live view, visits, recorder, two encoders and the clip
+//! writer. Only visits and the clip writer use the disk, which can take long.
+//! Whatever is waiting for them has a limit, and beyond that it is dropped.
 
 use crate::{
     Result,
@@ -25,7 +27,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc::{self, SyncSender, TrySendError}};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -40,8 +42,16 @@ const DETECT_EVERY: u64 = 6;
 const CHUNK: usize = 30;
 /// Frames kept from before someone arrives (3 s).
 const BEFORE: usize = 45;
-/// Chunks waiting for an encoder before new ones are dropped.
+/// Pictures of 1.8 MB each that may wait for the recorder (1 s) or for the visits (1 s).
+const MAX_FRAMES: usize = 15;
+const MAX_SEEN: usize = 5;
+/// Chunks waiting for an encoder before new ones are dropped, 55 MB each.
 const MAX_WAITING: usize = 6;
+/// Chunks waiting for the disk, including those: a minute of video, or this many bytes.
+const MAX_UNWRITTEN: usize = 30;
+const MAX_BYTES: usize = 32 << 20;
+/// When it shows that visits are waiting for the disk.
+const STALLED: Duration = Duration::from_secs(3);
 /// Recording pauses when nobody has been seen for this long.
 const PAUSE_AFTER_MS: i64 = 5000;
 const BITRATE: u32 = 2_000_000;
@@ -52,7 +62,7 @@ const RETRY: Duration = Duration::from_secs(30);
 /// A snapshot must be this much better to replace the last one, to spare the flash storage.
 const BETTER: f32 = 0.03;
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Person { pub score: f32, pub bbox: [f32; 4], pub ignored: bool }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -69,8 +79,10 @@ pub enum Pause {
     /// The clip has its full length.
     ClipLimit,
     DailyLimit,
-    /// Too little free space, or it can't be found out or written to.
+    /// Too little free space, or it can't be found out or written to, or not fast enough.
     Storage,
+    /// More video than the encoders can handle.
+    Overload,
 }
 
 /// What the recorder and the clip writer are doing.
@@ -82,7 +94,7 @@ pub struct Capture {
     now: Option<(i64, Option<Pause>)>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Status {
     pub occupied: bool,
     /// When `occupied` last changed (ms since 1970); 0 until the first change.
@@ -219,7 +231,41 @@ pub fn now_ms() -> i64 {
 
 struct Frame { data: Vec<u8>, at: Instant, period: Period }
 
-enum Record { Frame(Arc<Frame>), Start(i64, Period), Stop }
+enum Record {
+    Frame(Arc<Frame>),
+    /// The visit, the period it started in, and how many seconds its clip may
+    /// have; `None` if the daily limit leaves no room for one.
+    Start(i64, Period, Option<u32>),
+    Stop,
+}
+
+/// The recorder can't look this up, as that may have to wait for the disk.
+fn start_clip(app: &App, id: i64, period: Period) -> Record {
+    let (max_clip, daily_mb) = { let s = app.settings.read().unwrap(); (s.max_clip, s.daily_mb) };
+    Record::Start(id, period, worth_a_clip(daily_mb, app.store.usage.recent(now_ms())).then_some(max_clip))
+}
+
+/// Video between the recorder and the disk.
+#[derive(Default)]
+struct Backlog {
+    /// Chunks that aren't encoded yet.
+    raw: AtomicUsize,
+    /// Chunks that aren't written yet, including those.
+    unwritten: AtomicUsize,
+    /// Size of what is encoded but not written.
+    bytes: AtomicUsize,
+}
+
+impl Backlog {
+    /// Why nothing more fits.
+    fn full(&self) -> Option<Pause> {
+        if self.unwritten.load(Relaxed) >= MAX_UNWRITTEN || self.bytes.load(Relaxed) >= MAX_BYTES { Some(Pause::Storage) }
+        else if self.raw.load(Relaxed) >= MAX_WAITING { Some(Pause::Overload) }
+        else { None }
+    }
+}
+
+fn size(e: &Encoded) -> usize { e.as_ref().map_or(0, |e| e.0.iter().map(|s| s.data.len()).sum()) }
 
 /// Encoded chunk, or an error.
 type Encoded = Result<(Vec<Sample>, (Vec<u8>, Vec<u8>))>;
@@ -230,7 +276,7 @@ enum Write { Open(i64), Chunk(mpsc::Receiver<Encoded>), Close }
 pub fn run(app: Arc<App>, tflite: String, model: String, device: String) -> Result<()> {
     let (failed_tx, failed) = mpsc::channel::<String>();
     let last_seen = Arc::new(AtomicI64::new(0));
-    let waiting = Arc::new(AtomicUsize::new(0));
+    let backlog = Arc::new(Backlog::default());
     let mut threads = vec![];
     let stopping = app.clone();
     let mut start = |name: &'static str, work: Box<dyn FnOnce() -> Result<()> + Send>| {
@@ -252,24 +298,28 @@ pub fn run(app: Arc<App>, tflite: String, model: String, device: String) -> Resu
 
     let (detect_tx, detect_rx) = mpsc::sync_channel::<Arc<Frame>>(1);
     let (live_tx, live_rx) = mpsc::sync_channel::<Arc<Frame>>(1);
-    let (record_tx, record_rx) = mpsc::channel::<Record>();
+    let (seen_tx, seen_rx) = mpsc::sync_channel::<(Arc<Frame>, Seen)>(MAX_SEEN);
+    let (record_tx, record_rx) = mpsc::sync_channel::<Record>(MAX_FRAMES);
+    // `Backlog` limits these
     let (chunk_tx, chunk_rx) = mpsc::channel::<ChunkJob>();
     let (write_tx, write_rx) = mpsc::channel::<Write>();
     let chunk_rx = Arc::new(Mutex::new(chunk_rx));
 
     for name in ["encoder 1", "encoder 2"] {
-        let (rx, waiting) = (chunk_rx.clone(), waiting.clone());
-        start(name, Box::new(move || encode(&rx, &waiting)))?;
+        let (rx, backlog) = (chunk_rx.clone(), backlog.clone());
+        start(name, Box::new(move || encode(&rx, &backlog)))?;
     }
-    { let app = app.clone(); start("clip writer", Box::new(move || write_clips(&app, &write_rx)))?; }
-    { let (app, seen, waiting) = (app.clone(), last_seen.clone(), waiting.clone());
-      start("recorder", Box::new(move || record(&app, &record_rx, &chunk_tx, &write_tx, &seen, &waiting)))?; }
+    { let (app, backlog) = (app.clone(), backlog.clone()); start("clip writer", Box::new(move || write_clips(&app, &write_rx, &backlog)))?; }
+    { let (app, seen) = (app.clone(), last_seen.clone());
+      start("recorder", Box::new(move || record(&app, &record_rx, &chunk_tx, &write_tx, &seen, &backlog)))?; }
     { let app = app.clone(); start("live view", Box::new(move || live(&app, &live_rx)))?; }
     { let (app, tx) = (app.clone(), record_tx.clone());
-      start("detection", Box::new(move || detect(&app, &detect_rx, &tx, &last_seen, &tflite, &model)))?; }
+      start("visits", Box::new(move || follow(&app, &seen_rx, &tx)))?; }
+    { let app = app.clone(); start("detection", Box::new(move || detect(&app, &detect_rx, &seen_tx, &last_seen, &tflite, &model)))?; }
     start("camera", Box::new(move || {
         let mut cam = Camera::open(&device, WIDTH as u32, HEIGHT as u32, 30)?;
         let mut stamp = Stamp::new(cam.buffers());
+        let mut lost = 0u64;
         for n in 0u64.. {
             if app.stop.load(Relaxed) { break }
             let to_record = n % RECORD_EVERY == 0;
@@ -286,7 +336,13 @@ pub fn run(app: Arc<App>, tflite: String, model: String, device: String) -> Resu
             // a busy detector or live encoder just misses a frame
             if to_detect { let _ = detect_tx.try_send(frame.clone()); }
             if to_live { let _ = live_tx.try_send(frame.clone()); }
-            if to_record && record_tx.send(Record::Frame(frame)).is_err() { break }
+            if to_record {
+                match record_tx.try_send(Record::Frame(frame)) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => { lost += 1; if lost % 100 == 1 { eprintln!("the recorder is behind: {lost} pictures dropped so far") } }
+                    Err(TrySendError::Disconnected(_)) => break,
+                }
+            }
         }
         Ok(())
     }))?;
@@ -316,18 +372,89 @@ fn with_boxes(enc: &mut JpegEncoder, frame: &Frame, boxes: &[[f32; 4]]) -> Resul
     enc.encode(&picture, WIDTH, HEIGHT)
 }
 
-fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, record: &mpsc::Sender<Record>, last_seen: &AtomicI64, tflite: &str, model: &str) -> Result<()> {
+fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, visits: &SyncSender<(Arc<Frame>, Seen)>, last_seen: &AtomicI64, tflite: &str, model: &str) -> Result<()> {
     let mut det = Detector::new(tflite, model)?;
     let (w, h) = (det.width(), det.height());
-    let mut watcher = Watcher::new(app, record, last_seen)?;
+    let mut room = Room::new(app, last_seen);
     for f in frames {
         yuyv_to_rgb_average(&f.data, WIDTH, HEIGHT, det.input(), w, h);
         let found = det.run(0.1)?;
-        watcher.see(&f, &found, now_ms())?;
+        let seen = room.see(&found, now_ms());
+        room.hand_over(visits, f, seen)?;
     }
+    Ok(())
+}
+
+/// Stores visits, apart from the detection, as the disk can take long.
+fn follow(app: &App, seen: &mpsc::Receiver<(Arc<Frame>, Seen)>, record: &SyncSender<Record>) -> Result<()> {
+    let mut watcher = Watcher::new(app, record)?;
+    for (f, s) in seen { watcher.see(&f, s)? }
     // the camera has closed
     watcher.finish();
     Ok(())
+}
+
+/// What a picture shows, by the settings at that time.
+struct Seen { people: Vec<Person>, settings: Settings, /** For the guided setup. */ paused: bool, now: i64 }
+
+/// Tells the status who is there. Never waits for the disk.
+struct Room<'a> {
+    app: &'a App,
+    last_seen: &'a AtomicI64,
+    presence: Presence,
+    settings: Settings,
+    /// When a picture was last taken on for the visits.
+    taken: Instant,
+}
+
+impl<'a> Room<'a> {
+    fn new(app: &'a App, last_seen: &'a AtomicI64) -> Self {
+        Self { app, last_seen, presence: Presence::default(), settings: app.settings.read().unwrap().clone(), taken: Instant::now() }
+    }
+
+    fn see(&mut self, found: &[Detection], now: i64) -> Seen {
+        let app = self.app;
+        // they are locked while a change is being saved; the gate already knows of a pause
+        if let Ok(s) = app.settings.try_read() { self.settings.clone_from(&s) }
+        let settings = &self.settings;
+        let people: Vec<Person> = found.iter().filter(|d| d.class == 0 && d.score >= settings.threshold)
+            .map(|d| Person { score: d.score, bbox: d.bbox.map(|v| v.clamp(0.0, 1.0)), ignored: settings.ignores(d) }).collect();
+        // people who are too small anyway don't need an ignored area
+        let large: Vec<_> = found.iter().filter(|d| !settings.too_small(d)).cloned().collect();
+        let paused = {
+            let mut setup = app.setup.lock().unwrap();
+            let paused = setup.observe(now, &large);
+            app.gate.set_setup(paused, now);
+            paused
+        };
+        let someone = people.iter().any(|p| !p.ignored);
+        if someone { self.last_seen.store(now, Relaxed) }
+        self.presence.update(now, someone, settings.empty_after);
+        app.status.send_modify(|s| {
+            if s.occupied != self.presence.occupied || s.since == 0 { s.since = now }
+            s.occupied = self.presence.occupied;
+            s.people.clone_from(&people);
+        });
+        Seen { people, settings: settings.clone(), paused, now }
+    }
+
+    /// While the visits wait for the disk, pictures are left out.
+    fn hand_over(&mut self, visits: &SyncSender<(Arc<Frame>, Seen)>, f: Arc<Frame>, seen: Seen) -> Result<()> {
+        match visits.try_send((f, seen)) {
+            Ok(()) => self.taken = Instant::now(),
+            Err(TrySendError::Disconnected(_)) => return Err("visits are gone".into()),
+            Err(TrySendError::Full(_)) => if self.taken.elapsed() > STALLED {
+                // `Watcher` corrects this as soon as it goes on
+                self.app.status.send_if_modified(|s| {
+                    let new = s.recording || s.pause.is_none();
+                    s.recording = false;
+                    s.pause.get_or_insert(Pause::Storage);
+                    new
+                });
+            },
+        }
+        Ok(())
+    }
 }
 
 /// Readers see the old or the new picture, never half of one. The visit goes
@@ -357,14 +484,11 @@ struct Evidence {
     complete: Option<(Arc<Frame>, Vec<[f32; 4]>)>,
 }
 
-/// Turns detections into visits and the room's status.
+/// Turns what is seen into visits, and tells the status about them.
 struct Watcher<'a> {
     app: &'a App,
-    record: &'a mpsc::Sender<Record>,
-    last_seen: &'a AtomicI64,
+    record: &'a SyncSender<Record>,
     enc: JpegEncoder,
-    /// For the live status, which goes on during pauses.
-    presence: Presence,
     evidence: Evidence,
     /// Temperature, free space, and what would stop a new clip.
     slow_values: (Instant, f64, Option<u64>, Option<Pause>),
@@ -373,31 +497,17 @@ struct Watcher<'a> {
 }
 
 impl<'a> Watcher<'a> {
-    fn new(app: &'a App, record: &'a mpsc::Sender<Record>, last_seen: &'a AtomicI64) -> Result<Self> {
+    fn new(app: &'a App, record: &'a SyncSender<Record>) -> Result<Self> {
         Ok(Self {
-            app, record, last_seen, enc: JpegEncoder::new(85, Chroma::Half)?,
-            presence: Presence::default(), evidence: Evidence::default(),
+            app, record, enc: JpegEncoder::new(85, Chroma::Half)?, evidence: Evidence::default(),
             slow_values: (Instant::now() - Duration::from_secs(60), 0.0, None, None), last_save: Instant::now(), last_problem: None,
         })
     }
 
-    /// Takes the detections of one picture.
-    fn see(&mut self, f: &Arc<Frame>, found: &[Detection], now: i64) -> Result<()> {
+    /// Takes one picture.
+    fn see(&mut self, f: &Arc<Frame>, Seen { people, settings, paused, now }: Seen) -> Result<()> {
         let app = self.app;
-        let settings = app.settings.read().unwrap().clone();
-        let people: Vec<Person> = found.iter().filter(|d| d.class == 0 && d.score >= settings.threshold)
-            .map(|d| Person { score: d.score, bbox: d.bbox.map(|v| v.clamp(0.0, 1.0)), ignored: settings.ignores(d) }).collect();
-
-        // people who are too small anyway don't need an ignored area
-        let large: Vec<_> = found.iter().filter(|d| !settings.too_small(d)).cloned().collect();
-        let paused = {
-            let mut setup = app.setup.lock().unwrap();
-            let paused = setup.observe(now, &large);
-            app.gate.set_setup(paused, now);
-            paused
-        };
         let planned = settings.armed && settings.schedule.active(now);
-        self.presence.update(now, people.iter().any(|p| !p.ignored), settings.empty_after);
 
         // a picture that arrives late, after a change, doesn't count
         let current = app.gate.check(now);
@@ -433,16 +543,15 @@ impl<'a> Watcher<'a> {
             else if app.unsynced.load(Relaxed) { Some(Pause::Storage) }
             // before the first piece of video is refused, too
             else { capture.and_then(|c| c.1).or(blocked) };
-        app.status.send_modify(|s| {
-            if s.occupied != self.presence.occupied || s.since == 0 { s.since = now }
-            s.occupied = self.presence.occupied;
-            s.people = people;
-            s.visit = visit;
-            s.recording = capture.is_some() && pause.is_none();
-            s.pause = pause;
-            s.visits = app.store.changes();
-            s.starts = if settings.armed && !planned { settings.schedule.next_start(now) } else { None };
-            (s.temperature, s.free_mb) = (self.slow_values.1, self.slow_values.2);
+        let starts = if settings.armed && !planned { settings.schedule.next_start(now) } else { None };
+        app.status.send_if_modified(|s| {
+            let new = Status {
+                visit, recording: capture.is_some() && pause.is_none(), pause, visits: app.store.changes(), starts,
+                temperature: self.slow_values.1, free_mb: self.slow_values.2, ..s.clone()
+            };
+            let changed = new != *s;
+            *s = new;
+            changed
         });
         Ok(())
     }
@@ -453,7 +562,6 @@ impl<'a> Watcher<'a> {
         let boxes: Vec<[f32; 4]> = people.iter().filter(|p| !p.ignored).map(|p| p.bbox).collect();
         let best = people.iter().filter(|p| !p.ignored).map(|p| p.score).fold(0.0, f32::max);
         let count = boxes.len();
-        if count > 0 { self.last_seen.store(now, Relaxed) }
         let e = &mut self.evidence;
         let steady_count = e.steady.update(count);
         if count >= steady_count { e.complete = Some((f.clone(), boxes.clone())) }
@@ -466,7 +574,7 @@ impl<'a> Watcher<'a> {
                 let id = app.store.begin(now, people)?;
                 let visit = Visit { id, start: now, people, ..Visit::default() };
                 let reported = app.mail.arrived(id).unwrap_or_else(|e| { eprintln!("can't queue the email for visit {id}: {e}"); false });
-                self.record.send(Record::Start(id, f.period))?;
+                self.record.send(start_clip(app, id, f.period))?;
                 e.running = Some(Running { crowd: Crowd::new(now, visit.people), visit, best: 0.0, reported });
             }
             None => {}
@@ -541,27 +649,30 @@ impl Budget {
 struct Chunks<'a> {
     encoders: &'a mpsc::Sender<ChunkJob>,
     writer: &'a mpsc::Sender<Write>,
-    waiting: &'a AtomicUsize,
+    backlog: &'a Backlog,
     budget: Budget,
-    dropped: usize,
+    /// Why the last chunk was dropped, and how many since it began.
+    behind: Option<(Pause, u32)>,
 }
 
 impl Chunks<'_> {
     /// `end`: when the last frame stops being shown.
     fn send(&mut self, mut frames: Vec<Arc<Frame>>, end: Instant) -> Result<()> {
         if frames.is_empty() { return Ok(()) }
-        if self.waiting.load(Relaxed) >= MAX_WAITING {
-            self.dropped += 1;
-            eprintln!("encoders too slow: dropped {} chunks so far", self.dropped);
+        if let Some(why) = self.backlog.full() {
+            if self.behind.is_none() { eprintln!("{}, so video is left out", if why == Pause::Overload { "the encoders are too slow" } else { "the disk is too slow" }) }
+            self.behind = Some((why, self.behind.map_or(0, |b| b.1) + 1));
             return Ok(());
         }
+        if let Some((_, n)) = self.behind.take() { eprintln!("video goes on, {n} pieces of two seconds were left out") }
         let times: Vec<Instant> = frames.iter().map(|f| f.at).collect();
         let mut durations = durations(&times, end);
         let fit = self.budget.take(&durations);
         frames.truncate(fit);
         durations.truncate(fit);
         if fit == 0 { return Ok(()) }
-        self.waiting.fetch_add(1, Relaxed);
+        self.backlog.raw.fetch_add(1, Relaxed);
+        self.backlog.unwritten.fetch_add(1, Relaxed);
         let (reply, encoded) = mpsc::channel();
         self.encoders.send(ChunkJob { frames, durations, reply })?;
         self.writer.send(Write::Chunk(encoded)).map_err(|_| "clip writer is gone")?;
@@ -575,8 +686,9 @@ impl Chunks<'_> {
     }
 }
 
-/// Keeps the last seconds in memory and turns visits into chunks.
-fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJob>, writer: &mpsc::Sender<Write>, last_seen: &AtomicI64, waiting: &AtomicUsize) -> Result<()> {
+/// Keeps the last seconds in memory and turns visits into chunks. Never waits
+/// for the disk or the encoders.
+fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJob>, writer: &mpsc::Sender<Write>, last_seen: &AtomicI64, backlog: &Backlog) -> Result<()> {
     let mut before: VecDeque<Arc<Frame>> = VecDeque::new();
     let mut chunk: Vec<Arc<Frame>> = vec![];
     // the visit being recorded
@@ -584,7 +696,7 @@ fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJ
     // which limit it is if the budget is used up
     let mut limit = Pause::ClipLimit;
     let mut period = 0;
-    let mut chunks = Chunks { encoders, writer, waiting, budget: Budget::default(), dropped: 0 };
+    let mut chunks = Chunks { encoders, writer, backlog, budget: Budget::default(), behind: None };
     for msg in rx {
         match msg {
             Record::Frame(f) => {
@@ -595,17 +707,19 @@ fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJ
                     visit = None;
                     period = f.period;
                 }
-                let now = {
+                let on = {
                     let mut c = app.capture.lock().unwrap();
-                    c.now = visit.map(|v| (v, match c.stopped {
+                    let pause = visit.map(|v| match c.stopped {
                         Some((id, why)) if id == v => Some(why),
                         _ if chunks.budget.is_empty() => Some(limit),
                         _ => (now_ms() - last_seen.load(Relaxed) >= PAUSE_AFTER_MS).then_some(Pause::Nobody),
-                    }));
-                    c.now
+                    });
+                    // goes on by itself when there is room again
+                    c.now = visit.zip(pause).map(|(v, p)| (v, p.or(chunks.behind.map(|b| b.0))));
+                    pause == Some(None)
                 };
                 if !allowed(period) { continue }
-                if matches!(now, Some((_, None))) {
+                if on {
                     // after a pause this first adds the seconds before the person came back
                     chunk.extend(before.drain(..));
                     chunk.push(f.clone());
@@ -620,17 +734,13 @@ fn record(app: &App, rx: &mpsc::Receiver<Record>, encoders: &mpsc::Sender<ChunkJ
                     if before.len() > BEFORE { before.pop_front(); }
                 }
             }
-            Record::Start(id, from) => {
+            Record::Start(id, from, seconds) => {
                 writer.send(Write::Open(id)).map_err(|_| "clip writer is gone")?;
                 // recording may have paused since this visit started
                 visit = (from == period).then_some(id);
-                let (max_clip, daily_mb) = { let s = app.settings.read().unwrap(); (s.max_clip, s.daily_mb) };
-                let worth = worth_a_clip(daily_mb, app.store.usage.recent(now_ms()));
-                limit = if worth { Pause::ClipLimit } else { Pause::DailyLimit };
-                chunks.budget = if worth { Budget::new(max_clip) } else {
-                    eprintln!("visit {id}: no clip, the daily limit is reached");
-                    Budget::default()
-                };
+                limit = if seconds.is_some() { Pause::ClipLimit } else { Pause::DailyLimit };
+                if seconds.is_none() { eprintln!("visit {id}: no clip, the daily limit is reached") }
+                chunks.budget = seconds.map(Budget::new).unwrap_or_default();
             }
             Record::Stop => {
                 chunks.end(&mut chunk)?;
@@ -686,15 +796,25 @@ fn encode_chunk(enc: &mut Encoder, planar: &mut [u8], job: &mut ChunkJob) -> Enc
     Ok((samples, sets.ok_or("encoder sent no parameter sets")?))
 }
 
-fn encode(jobs: &Mutex<mpsc::Receiver<ChunkJob>>, waiting: &AtomicUsize) -> Result<()> {
+fn encode(jobs: &Mutex<mpsc::Receiver<ChunkJob>>, backlog: &Backlog) -> Result<()> {
     let mut enc = encoder()?;
     let mut planar = vec![0; WIDTH * HEIGHT * 3 / 2];
     loop {
         let job = jobs.lock().map_err(|_| "other encoder panicked")?.recv();
         let Ok(mut job) = job else { return Ok(()) };
         let encoded = encode_chunk(&mut enc, &mut planar, &mut job);
-        waiting.fetch_sub(1, Relaxed);
+        backlog.bytes.fetch_add(size(&encoded), Relaxed);
+        backlog.raw.fetch_sub(1, Relaxed);
         let _ = job.reply.send(encoded);
+    }
+}
+
+/// A chunk that takes up memory until this is dropped.
+struct Written<'a>(&'a Backlog, usize);
+impl Drop for Written<'_> {
+    fn drop(&mut self) {
+        self.0.bytes.fetch_sub(self.1, Relaxed);
+        self.0.unwritten.fetch_sub(1, Relaxed);
     }
 }
 
@@ -735,7 +855,7 @@ fn write_chunk(app: &App, id: i64, w: &mut Mp4Writer, samples: &[Sample], sets: 
 }
 
 /// A clip that can't go on keeps what it has; the next visit tries again.
-fn write_clips(app: &App, rx: &mpsc::Receiver<Write>) -> Result<()> {
+fn write_clips(app: &App, rx: &mpsc::Receiver<Write>, backlog: &Backlog) -> Result<()> {
     let mut clip: Option<Clip> = None;
     for msg in rx {
         match msg {
@@ -744,7 +864,9 @@ fn write_clips(app: &App, rx: &mpsc::Receiver<Write>) -> Result<()> {
                 clip = Some(Clip { id, writer, stopped: false, mailed: false });
             }
             Write::Chunk(encoded) => {
-                let (samples, sets) = encoded.recv()??;
+                let encoded = encoded.recv()?;
+                let _written = Written(backlog, size(&encoded));
+                let (samples, sets) = encoded?;
                 let Some(c) = clip.as_mut().filter(|c| !c.stopped) else { continue };
                 if let Err((why, e)) = write_chunk(app, c.id, &mut c.writer, &samples, &sets) {
                     eprintln!("the clip of visit {} ends early: {e}", c.id);
@@ -805,6 +927,13 @@ fn close(app: &App, Clip { id, writer, .. }: Clip) {
 mod tests {
     use super::*;
 
+    /// Detection and visits in one, as if the disk were fast.
+    struct Eyes<'a> { room: Room<'a>, watcher: Watcher<'a> }
+    impl<'a> Eyes<'a> {
+        fn new(app: &'a App, record: &'a SyncSender<Record>, last_seen: &'a AtomicI64) -> Result<Self> { Ok(Self { room: Room::new(app, last_seen), watcher: Watcher::new(app, record)? }) }
+        fn see(&mut self, f: &Arc<Frame>, found: &[Detection], now: i64) -> Result<()> { let seen = self.room.see(found, now); self.watcher.see(f, seen) }
+    }
+
     /// Encodes chunks on two encoders, as in operation, into a clip for ffmpeg to check.
     #[test]
     fn clip_from_two_encoders_is_valid() {
@@ -844,12 +973,12 @@ mod tests {
     fn small(mark: u8, period: Period) -> Record { Record::Frame(Arc::new(Frame { data: vec![mark], at: Instant::now(), period })) }
     /// The marks of all frames that would be saved, per chunk, and the number of clips.
     fn saved(app: &App, messages: Vec<Record>) -> (Vec<Vec<u8>>, usize) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(9999);
         let (chunk_tx, chunks) = mpsc::channel();
         let (write_tx, writes) = mpsc::channel();
         for m in messages { tx.send(m).unwrap() }
         drop(tx);
-        record(app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(now_ms()), &AtomicUsize::new(0)).unwrap();
+        record(app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(now_ms()), &Backlog::default()).unwrap();
         drop((chunk_tx, write_tx));
         (chunks.iter().map(|c| c.frames.iter().map(|f| f.data[0]).collect()).collect(), writes.iter().filter(|w| matches!(w, Write::Open(_))).count())
     }
@@ -861,32 +990,32 @@ mod tests {
         let run = |mark, period, n: usize| (0..n).map(move |_| small(mark, period));
         // the usual three seconds from before the visit
         let mut m: Vec<_> = run(0, 1, 10).chain(run(1, 1, 45)).collect();
-        m.push(Record::Start(now_ms(), 1));
+        m.push(start_clip(&app, now_ms(), 1));
         m.extend(run(2, 1, 5));
         m.push(Record::Stop);
         assert_eq!(saved(&app, m).0.concat(), [vec![1; 45], vec![2; 5]].concat());
 
         // paused while nobody was there: the seconds from before the pause go too
         let mut m: Vec<_> = run(1, 1, 20).chain(run(PAUSED, 2, 20)).chain(run(3, 3, 5)).collect();
-        m.push(Record::Start(now_ms(), 3));
+        m.push(start_clip(&app, now_ms(), 3));
         m.extend(run(4, 3, 2));
         m.push(Record::Stop);
         assert_eq!(saved(&app, m).0, [[3, 3, 3, 3, 3, 4, 4]]);
 
         // paused during a visit; the detector's messages arrive late
         let mut m: Vec<_> = run(1, 1, 5).collect();
-        m.push(Record::Start(now_ms(), 1));
+        m.push(start_clip(&app, now_ms(), 1));
         m.extend(run(2, 1, 5).chain(run(PAUSED, 2, 60)).chain(run(3, 3, 5)));
         m.push(Record::Stop);
         m.extend(run(4, 3, 3));
-        m.push(Record::Start(now_ms(), 3));
+        m.push(start_clip(&app, now_ms(), 3));
         m.extend(run(5, 3, 2));
         m.push(Record::Stop);
         assert_eq!(saved(&app, m), (vec![vec![1, 1, 1, 1, 1, 2, 2, 2, 2, 2], vec![3, 3, 3, 3, 3, 4, 4, 4, 5, 5]], 2));
 
         // the pause began before the start of the visit got here
         let mut m: Vec<_> = run(1, 1, 5).chain(run(PAUSED, 2, 1)).collect();
-        m.push(Record::Start(now_ms(), 1));
+        m.push(start_clip(&app, now_ms(), 1));
         m.extend(run(PAUSED, 2, 40).chain(run(3, 3, 40)));
         m.push(Record::Stop);
         assert_eq!(saved(&app, m), (vec![], 1));
@@ -898,9 +1027,9 @@ mod tests {
     fn a_pause_needs_fresh_evidence() {
         let app = app("pause-test-2");
         app.mail.save(crate::mail::Config { enabled: true, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), ..Default::default() }).unwrap();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(9999);
         let seen = AtomicI64::new(0);
-        let mut w = Watcher::new(&app, &tx, &seen).unwrap();
+        let mut w = Eyes::new(&app, &tx, &seen).unwrap();
         let grey = |level: u8, period| Arc::new(Frame { data: [level, 128].repeat(WIDTH * HEIGHT), at: Instant::now(), period });
         let set = |armed, now| {
             let mut s = app.settings.write().unwrap();
@@ -929,7 +1058,7 @@ mod tests {
         let start = |id| app.store.list().iter().find(|v| v.id == id).unwrap().start;
         let t = t + 60_000;
         for i in 0..5 { w.see(&day, &person(), t + i * 200).unwrap() }
-        assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 1)) if start(id) == t + 400));
+        assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 1, _)) if start(id) == t + 400));
         assert_eq!((app.status.borrow().visit.map(start), app.status.borrow().pause), (Some(t + 400), None));
         set(false, t + 1000);
         // a late picture must not continue the visit
@@ -941,7 +1070,7 @@ mod tests {
         w.see(&later, &person(), t + 2200).unwrap();
         assert!(rx.try_recv().is_err(), "one or two sightings aren't enough");
         w.see(&later, &person(), t + 2400).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 3)) if start(id) == t + 2400));
+        assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 3, _)) if start(id) == t + 2400));
         // the clock is set back, then the guided setup pauses
         for i in 0..3 { w.see(&later, &person(), t - 5000 + i).unwrap() }
         app.gate.set_setup(true, t);
@@ -1004,23 +1133,24 @@ mod tests {
     /// Lengths in ticks of the chunks that a visit with these frames gets.
     fn clip_ticks(app: &App, seconds: u32, frames: Vec<(u64, bool)>) -> Vec<Vec<u32>> {
         app.settings.write().unwrap().max_clip = seconds;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(9999);
         let (chunk_tx, chunks) = mpsc::channel();
         let (write_tx, _writes) = mpsc::channel();
         let (start, seen) = (Instant::now(), AtomicI64::new(now_ms()));
-        let waiting = AtomicUsize::new(0);
+        let backlog = Backlog::default();
         thread::scope(|s| {
-            let (seen, waiting) = (&seen, &waiting);
-            s.spawn(move || record(app, &rx, &chunk_tx, &write_tx, seen, waiting).unwrap());
+            let (seen, backlog) = (&seen, &backlog);
+            s.spawn(move || record(app, &rx, &chunk_tx, &write_tx, seen, backlog).unwrap());
             // in place of the encoders
             let encoded = s.spawn(move || chunks.iter().map(|c| {
-                waiting.fetch_sub(1, Relaxed);
+                backlog.raw.fetch_sub(1, Relaxed);
+                backlog.unwritten.fetch_sub(1, Relaxed);
                 assert_eq!(c.frames.len(), c.durations.len());
                 c.durations
             }).collect());
             let mut there = true;
             for (i, (ms, person)) in frames.into_iter().enumerate() {
-                if i == BEFORE { tx.send(Record::Start(now_ms(), 1)).unwrap() }
+                if i == BEFORE { tx.send(start_clip(&app, now_ms(), 1)).unwrap() }
                 if person != there {
                     // let the recorder catch up before this changes
                     thread::sleep(Duration::from_millis(50));
@@ -1077,7 +1207,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             thread::scope(|s| {
                 let app = &app;
-                s.spawn(move || write_clips(app, &rx).unwrap());
+                s.spawn(move || write_clips(app, &rx, &Backlog::default()).unwrap());
                 tx.send(Write::Open(id)).unwrap();
                 for n in space { free.store(*n, Relaxed); tx.send(chunk()).unwrap(); thread::sleep(Duration::from_millis(30)) }
                 tx.send(Write::Close).unwrap();
@@ -1116,16 +1246,16 @@ mod tests {
         let recorder = |daily_mb, n, seen, stopped| {
             (app.settings.write().unwrap().daily_mb, app.settings.write().unwrap().max_clip) = (daily_mb, 10);
             *app.capture.lock().unwrap() = Capture { stopped, now: None };
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(9999);
             let (chunk_tx, chunks) = mpsc::channel();
             let (write_tx, _writes) = mpsc::channel();
             let start = Instant::now();
             let frame = |i: u64, period| Record::Frame(Arc::new(Frame { data: vec![], at: start + Duration::from_millis(i * 66), period }));
             tx.send(frame(0, 1)).unwrap();
-            tx.send(Record::Start(7, 1)).unwrap();
+            tx.send(start_clip(&app, 7, 1)).unwrap();
             for i in 1..=n { tx.send(frame(i, 1)).unwrap() }
             drop(tx);
-            record(&app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(seen), &AtomicUsize::new(0)).unwrap();
+            record(&app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(seen), &Backlog::default()).unwrap();
             drop(chunks);
             app.capture.lock().unwrap().now
         };
@@ -1137,12 +1267,12 @@ mod tests {
         assert_eq!(recorder(500, 20, now, Some((7, Pause::Storage))), Some((7, Some(Pause::Storage))));
 
         // what the website gets when nobody is there
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::sync_channel(9999);
         let seen = AtomicI64::new(0);
         let picture = Arc::new(Frame { data: vec![128; WIDTH * HEIGHT * 2], at: Instant::now(), period: 1 });
         let status = |app: &App| {
             app.gate.set_settings(&app.settings.read().unwrap(), now_ms());
-            Watcher::new(app, &tx, &seen).unwrap().see(&picture, &[], now_ms()).unwrap();
+            Eyes::new(app, &tx, &seen).unwrap().see(&picture, &[], now_ms()).unwrap();
             let s = app.status.borrow().clone();
             assert!(!s.recording && s.visit.is_none());
             (s.pause, s.starts.is_some())
@@ -1186,6 +1316,134 @@ mod tests {
         assert_eq!(serde_json::to_value(app.status.borrow().clone()).unwrap()["pause"], "storage");
     }
 
+    fn wait_for(what: &str, ready: impl Fn() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(20);
+        while !ready() { assert!(Instant::now() < limit, "{what}"); thread::sleep(Duration::from_millis(2)) }
+    }
+
+    #[test]
+    fn a_stalled_disk_limits_what_is_kept_in_memory() {
+        let mut app = app("stall-test");
+        // the disk hangs as long as this is held
+        let disk = Arc::new(Mutex::new(()));
+        let d = disk.clone();
+        app.store = Store::with_free(&app.data.join("visits"), Box::new(move |_| { drop(d.lock().unwrap()); Ok(1 << 40) })).unwrap();
+        for id in [1, 2] { app.store.add(Visit { id, people: 1, saving: true, ..Visit::default() }).unwrap(); }
+        let (tx, rx) = mpsc::sync_channel(MAX_FRAMES);
+        let (chunk_tx, chunks) = mpsc::channel::<ChunkJob>();
+        let (write_tx, writes) = mpsc::channel();
+        let (backlog, seen) = (Backlog::default(), AtomicI64::new(i64::MAX / 2));
+        let pause = || app.capture.lock().unwrap().now.and_then(|n| n.1);
+        thread::scope(|s| {
+            let (app, backlog, seen) = (&app, &backlog, &seen);
+            s.spawn(move || record(app, &rx, &chunk_tx, &write_tx, seen, backlog).unwrap());
+            s.spawn(move || write_clips(app, &writes, backlog).unwrap());
+            // in place of the encoders: one picture of 10 kB for each, marked with the visit
+            s.spawn(move || for c in chunks {
+                let samples = c.frames.iter().zip(&c.durations).enumerate().map(|(i, (f, d))| crate::mp4::fake(10_000, f.data[0], i == 0, *d)).collect();
+                let encoded = Ok((samples, (vec![0x67, 66, 0, 31], vec![0x68, 1])));
+                backlog.bytes.fetch_add(size(&encoded), Relaxed);
+                backlog.raw.fetch_sub(1, Relaxed);
+                let _ = c.reply.send(encoded);
+            });
+            let start = Instant::now();
+            let mut n = 0;
+            let mut film = |mark, seconds: u64| for _ in 0..seconds * 15 {
+                n += 1;
+                tx.send(Record::Frame(Arc::new(Frame { data: vec![mark], at: start + Duration::from_millis(n * 66), period: 1 }))).unwrap();
+                wait_for("encoders", || backlog.raw.load(Relaxed) < 2);
+                assert!(backlog.unwritten.load(Relaxed) <= MAX_UNWRITTEN);
+            };
+            film(1, 1);
+            tx.send(Record::Start(1, 1, Some(600))).unwrap();
+            film(1, 10);
+            assert_eq!(pause(), None);
+            let stalled = disk.lock().unwrap();
+            // the settings are being changed, too
+            let locked = app.settings.write().unwrap();
+            film(1, 200);
+            assert_eq!((backlog.unwritten.load(Relaxed), pause()), (MAX_UNWRITTEN, Some(Pause::Storage)));
+            assert!(backlog.bytes.load(Relaxed) <= MAX_UNWRITTEN * CHUNK * 10_000);
+            // the visit changes meanwhile
+            tx.send(Record::Stop).unwrap();
+            tx.send(Record::Start(2, 1, Some(600))).unwrap();
+            film(2, 20);
+            assert_eq!(pause(), Some(Pause::Storage));
+            drop((stalled, locked));
+            wait_for("the disk", || backlog.unwritten.load(Relaxed) == 0);
+            film(2, 20);
+            assert_eq!(pause(), None);
+            // ends with the queues full
+            let stalled = disk.lock().unwrap();
+            film(2, 100);
+            tx.send(Record::Stop).unwrap();
+            drop(tx);
+            drop(stalled);
+        });
+        assert_eq!((backlog.raw.load(Relaxed), backlog.unwritten.load(Relaxed), backlog.bytes.load(Relaxed)), (0, 0, 0));
+        let mut bytes = 0;
+        for (id, seconds) in [(1, 55.0..80.0), (2, 60.0..90.0)] {
+            let clip = std::fs::read(app.store.path(id).join("clip.mp4")).unwrap();
+            let f = crate::mp4::inspect(std::fs::File::open(app.store.path(id).join("clip.mp4")).unwrap(), crate::mp4::Look::Full).unwrap().unwrap();
+            assert!(f.complete && seconds.contains(&f.seconds), "{}", f.seconds);
+            // nothing of the other visit
+            assert!(clip.windows(500).step_by(500).filter(|w| w.iter().all(|b| *b == w[0])).all(|w| w[0] == id as u8 || w[0] == 0));
+            bytes += clip.len() as u64;
+        }
+        let written = app.store.usage.recent(now_ms());
+        assert!(written.abs_diff(bytes) < 2000, "{written} noted, {bytes} there");
+    }
+
+    #[test]
+    fn encoders_that_fall_behind_are_reported() {
+        let app = app("overload-test");
+        let (tx, rx) = mpsc::sync_channel(9999);
+        let (chunk_tx, chunks) = mpsc::channel();
+        let (write_tx, _writes) = mpsc::channel();
+        tx.send(small(0, 1)).unwrap();
+        tx.send(Record::Start(7, 1, Some(600))).unwrap();
+        for _ in 0..CHUNK * 20 { tx.send(small(0, 1)).unwrap() }
+        drop(tx);
+        record(&app, &rx, &chunk_tx, &write_tx, &AtomicI64::new(now_ms()), &Backlog::default()).unwrap();
+        drop(chunk_tx);
+        assert_eq!((chunks.iter().count(), app.capture.lock().unwrap().now), (MAX_WAITING, Some((7, Some(Pause::Overload)))));
+    }
+
+    #[test]
+    fn large_chunks_count_by_their_size() {
+        let b = Backlog::default();
+        assert_eq!(b.full(), None);
+        b.bytes.store(MAX_BYTES, Relaxed);
+        assert_eq!(b.full(), Some(Pause::Storage));
+    }
+
+    #[test]
+    fn the_status_goes_on_while_visits_wait_for_the_disk() {
+        let app = app("busy-test");
+        let seen = AtomicI64::new(0);
+        let mut room = Room::new(&app, &seen);
+        let (tx, rx) = mpsc::sync_channel(MAX_SEEN);
+        let picture = Arc::new(Frame { data: vec![], at: Instant::now(), period: 1 });
+        app.status.send_modify(|s| s.recording = true);
+        // a change is being saved
+        let locked = app.settings.write().unwrap();
+        for i in 0..20 { let s = room.see(&person(), 1000 + i * 200); room.hand_over(&tx, picture.clone(), s).unwrap() }
+        let status = || { let s = app.status.borrow(); (s.occupied, s.people.len(), s.recording, s.pause) };
+        assert_eq!((status(), Arc::strong_count(&picture)), ((true, 1, true, None), 1 + MAX_SEEN));
+        room.taken -= STALLED;
+        for i in 20..400 { let s = room.see(&[], 1000 + i * 200); room.hand_over(&tx, picture.clone(), s).unwrap() }
+        assert_eq!((status(), seen.load(Relaxed)), ((false, 0, false, Some(Pause::Storage)), 1000 + 19 * 200));
+        drop(locked);
+        // goes on, and the status is right again
+        let (records, _rx) = mpsc::sync_channel(9);
+        let mut w = Watcher::new(&app, &records).unwrap();
+        for (f, s) in rx.try_iter().filter(|(_, s)| s.now < 1200) { w.see(&f, s).unwrap() }
+        assert_eq!(status(), (false, 0, false, None));
+        drop(rx);
+        let s = room.see(&[], 99_000);
+        assert!(room.hand_over(&tx, picture, s).is_err());
+    }
+
     #[test]
     fn small_remainders_are_not_worth_a_clip() {
         assert!(worth_a_clip(500, 0) && worth_a_clip(500, 490 << 20));
@@ -1202,12 +1460,12 @@ mod tests {
     #[test]
     fn never_claims_to_record_without_space() {
         let mut app = app("claim-test");
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::sync_channel(9999);
         let seen = AtomicI64::new(0);
         let found = [Detection { class: 0, score: 0.9, bbox: [0.1, 0.1, 0.9, 0.5] }];
         // three pictures with a person; the recorder says that all is well
         let arrive = |app: &App| {
-            let mut w = Watcher::new(app, &tx, &seen).unwrap();
+            let mut w = Eyes::new(app, &tx, &seen).unwrap();
             for i in 0..4 {
                 let f = Arc::new(Frame { data: vec![128; WIDTH * HEIGHT * 2], at: Instant::now(), period: 1 });
                 w.see(&f, &found, now_ms() + i * 200).unwrap();
@@ -1230,7 +1488,7 @@ mod tests {
         let dir = app.data.join("visits");
         std::fs::remove_dir_all(&dir).unwrap();
         app.store = Store::with_free(&dir, Box::new(move |_| Ok(f.load(Relaxed)))).unwrap();
-        let mut w = Watcher::new(&app, &tx, &seen).unwrap();
+        let mut w = Eyes::new(&app, &tx, &seen).unwrap();
         for i in 0..4 {
             let f = Arc::new(Frame { data: vec![128; WIDTH * HEIGHT * 2], at: Instant::now(), period: 1 });
             w.see(&f, if i == 0 { &[] } else { &found }, now_ms() + i * 200).unwrap();
@@ -1381,7 +1639,7 @@ mod tests {
         let video = Cell::new(SIZE + 1_200_000);
         let record = |app: &App, id: i64, chunks: usize| {
             app.store.add(Visit { id, saving: true, ..Visit::default() }).unwrap();
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(9999);
             tx.send(Write::Open(id)).unwrap();
             for _ in 0..chunks {
                 let mut left = video.get();
@@ -1393,7 +1651,7 @@ mod tests {
             }
             tx.send(Write::Close).unwrap();
             drop(tx);
-            write_clips(app, &rx).unwrap();
+            write_clips(app, &rx, &Backlog::default()).unwrap();
             app.store.update(id, |v| v.end = Some(id)).unwrap();
             app.store.list().into_iter().find(|v| v.id == id).unwrap().clip_seconds
         };
@@ -1411,10 +1669,10 @@ mod tests {
         std::fs::remove_file(data.join("visits/check")).unwrap_err();
 
         let app = App::open(data.clone()).unwrap();
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::sync_channel(9999);
         let seen = AtomicI64::new(0);
         let picture = Arc::new(Frame { data: vec![128; WIDTH * HEIGHT * 2], at: Instant::now(), period: 1 });
-        let see = |app: &App| { Watcher::new(app, &tx, &seen).unwrap().see(&picture, &[], now_ms()).unwrap(); app.status.borrow().pause };
+        let see = |app: &App| { Eyes::new(app, &tx, &seen).unwrap().see(&picture, &[], now_ms()).unwrap(); app.status.borrow().pause };
         assert_eq!(see(&app), Some(Pause::Storage));
         assert!(app.store.usage.recent(now_ms()) >= used && app.store.list()[0].clip_seconds == Some(seconds));
         let app = open();
@@ -1437,9 +1695,9 @@ mod tests {
         let edit = |base: &str, changes: &str| serde_json::from_str::<Edit>(&format!(r#"{{"base":{base},"changes":{changes}}}"#)).unwrap();
         let file = || Settings::load(&app.data.join("settings.json")).unwrap();
         let shown = || {
-            let (tx, _rx) = mpsc::channel();
+            let (tx, _rx) = mpsc::sync_channel(9999);
             let picture = Arc::new(Frame { data: vec![128; WIDTH * HEIGHT * 2], at: Instant::now(), period: 1 });
-            Watcher::new(&app, &tx, &AtomicI64::new(0)).unwrap().see(&picture, &[], now_ms()).unwrap();
+            Eyes::new(&app, &tx, &AtomicI64::new(0)).unwrap().see(&picture, &[], now_ms()).unwrap();
             app.status.borrow().pause
         };
         let period = app.gate.check(now_ms());
@@ -1530,12 +1788,12 @@ mod tests {
         for id in 1..=2 { app.store.add(Visit { id, end: Some(id), ..Visit::default() }).unwrap(); }
         let record = |app: &App| {
             app.store.add(Visit { id: 3, saving: true, ..Visit::default() }).unwrap();
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(9999);
             let (reply, chunk) = mpsc::channel();
             reply.send(Ok((vec![crate::mp4::fake(400_000, 7, true, 90_000)], (vec![0x67, 66, 0, 31], vec![0x68, 1])))).unwrap();
             for w in [Write::Open(3), Write::Chunk(chunk), Write::Close] { tx.send(w).unwrap() }
             drop(tx);
-            write_clips(app, &rx).unwrap();
+            write_clips(app, &rx, &Backlog::default()).unwrap();
             app.capture.lock().unwrap().stopped.unwrap().1
         };
         app.settings.write().unwrap().daily_mb = 0;
@@ -1551,7 +1809,7 @@ mod tests {
         reply.send(Ok((vec![crate::mp4::fake(400_000, 7, true, 90_000)], (vec![0x67, 66, 0, 31], vec![0x68, 1])))).unwrap();
         for w in [Write::Open(3), Write::Chunk(chunk), Write::Close] { tx.send(w).unwrap() }
         drop(tx);
-        write_clips(&app, &rx).unwrap();
+        write_clips(&app, &rx, &Backlog::default()).unwrap();
         assert_eq!(app.capture.lock().unwrap().stopped.unwrap().1, Pause::Storage);
         assert_eq!(app.store.usage.recent(now_ms()), 0);
     }
