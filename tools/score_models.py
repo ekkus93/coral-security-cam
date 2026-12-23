@@ -12,18 +12,33 @@ def iou(a, b):
     if h <= 0 or w <= 0: return 0
     area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
     return h * w / (area(a) + area(b) - h * w)
-scores, ms = defaultdict(lambda: defaultdict(list)), {}
+scores, ms, seen = defaultdict(lambda: defaultdict(list)), {}, set()
 for path in sys.argv[2:]:
     for line in open(path):
         p = line.rstrip('\n').split('\t')
-        if p[0] == '#': ms[p[1]] = (p[2], float(p[3])); continue
+        if p[0] == '#':
+            try: ms[p[1]] = (p[2], float(p[3]))
+            except (IndexError, ValueError): print(f'{path}: unusable line: {line.strip()}', file=sys.stderr)
+            continue
         if len(p) != 4: continue
         model, method, photo, dets = p
         group = '-'.join(photo.split('-')[:2])
         dets = [list(map(float, d.split())) for d in dets.split(';') if d]
         people = OWN_PERSON if group == 'own-people' else truth.get(photo, [])
         if people: dets = [d for d in dets if any(iou(d[1:], t) >= 0.4 for t in people)]
+        seen.add((model, method))
         scores[model, method][group].append(max((d[0] for d in dets), default=0))
+GROUPS = {'coco-far': 25, 'coco-middle': 25, 'coco-near': 25, 'coco-empty': 40, 'own-people': 10, 'own-empty': 20}
+def problems(model, groups):
+    """What is missing for a fair comparison."""
+    found = [] if model in ms else ['no line with its time']
+    return found + [f'{len(groups.get(g, []))} of {n} photos "{g}"' for g, n in GROUPS.items() if len(groups.get(g, [])) != n]
+for (model, method), g in sorted(scores.items()):
+    if p := problems(model, g):
+        print(f"left out {model} ({method}): {', '.join(p)}", file=sys.stderr)
+        del scores[model, method]
+for model in sorted(set(ms) - {m for m, _ in seen}): print(f'left out {model}: no results', file=sys.stderr)
+if not scores: sys.exit('nothing to compare: no model has complete results')
 rate = lambda v, t: sum(s >= t for s in v)
 print('threshold chosen per model: lowest with at most 2 false alarms in the 40 COCO photos without people')
 print(f"{'model':46}{'resize':9}{'ms':>6} {'thr':>5} |{'far/25':>7}{'mid/25':>7}{'near/25':>8}{'own/10':>7} |{'own empty false/20':>19} | at 0.5: far mid near / false coco, own")

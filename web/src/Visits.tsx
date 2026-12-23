@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { api, clock, day, message, people, span, type Visit } from './api'
+import { newest } from './newest'
 
 function Player({ visit, close, deleted }: { visit: Visit; close: () => void; deleted: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -46,11 +47,14 @@ export function Visits({ refresh }: { refresh?: number }) {
   const [visits, setVisits] = useState<Visit[]>()
   const [open, setOpen] = useState<number>()
   const [error, setError] = useState('')
+  const [replies] = useState(newest)
   const load = useCallback(() => {
-    api<Visit[]>('GET', 'visits').then(v => { setVisits(v); setError('') }, e => setError(message(e)))
-  }, [])
+    const current = replies.ask()
+    api<Visit[]>('GET', 'visits').then(v => { if (current()) { setVisits(v); setError('') } }, e => { if (current()) setError(message(e)) })
+  }, [replies])
   // `refresh` changes with the list; the timer is for a lost connection
   useEffect(() => { load(); const t = setInterval(load, 10_000); return () => clearInterval(t) }, [load, refresh])
+  useEffect(() => replies.forget, [replies])
   const chosen = visits?.find(v => v.id === open)
   const days = Map.groupBy(visits ?? [], v => day(v.id))
   return (
@@ -76,7 +80,12 @@ export function Visits({ refresh }: { refresh?: number }) {
           </ul>
         </div>
       ))}
-      {chosen && <Player key={chosen.id} visit={chosen} close={() => setOpen(undefined)} deleted={() => { setOpen(undefined); load() }} />}
+      {chosen && <Player key={chosen.id} visit={chosen} close={() => setOpen(undefined)} deleted={() => {
+        setOpen(undefined)
+        replies.forget()
+        setVisits(visits => visits?.filter(v => v.id !== chosen.id))
+        load()
+      }} />}
     </section>
   )
 }

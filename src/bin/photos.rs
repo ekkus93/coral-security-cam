@@ -10,10 +10,19 @@ const W: usize = 1280;
 const H: usize = 720;
 const MODEL: &str = "/usr/share/edgetpudemo/mobilenet_ssd_v1_coco_quant_postprocess_edgetpu.tflite";
 
+/// The number of photos and the time between them.
+fn schedule(count: &str, gap: &str) -> Result<(u32, Duration)> {
+    let count = count.parse::<u32>().map_err(|_| format!("\"{count}\" isn't a number of photos"))?;
+    let gap = gap.parse().ok().and_then(|s| Duration::try_from_secs_f64(s).ok()).ok_or_else(|| format!("\"{gap}\" isn't a possible number of seconds"))?;
+    // the clock has to be able to reach the last one
+    if gap.checked_mul(count).and_then(|all| Instant::now().checked_add(all)).is_none() { return Err("that would take too long".into()) }
+    Ok((count, gap))
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     let [_, lib, dir, count, gap] = args.as_slice() else { return Err("usage: photos <lib> <dir> <count> <seconds>".into()) };
-    let (count, gap) = (count.parse::<u32>()?, Duration::from_secs_f64(gap.parse()?));
+    let (count, gap) = schedule(count, gap)?;
     let mut det = Detector::new(lib, MODEL)?;
     let (w, h) = (det.width(), det.height());
     let mut enc = JpegEncoder::new(95, Chroma::Full)?;
@@ -32,4 +41,19 @@ fn main() -> Result<()> {
         println!("{n:02}.jpg person: {}", if people.is_empty() { "none".into() } else { people.join("; ") });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_impossible_schedules() {
+        for (count, gap) in [("1", "-1"), ("1", "-0.001"), ("1", "nan"), ("0", "inf"), ("1", "-inf"), ("1", "1e300"), ("4000000000", "1e19"), ("2", "1e19"), ("1", ""), ("-1", "1"), ("x", "1")] {
+            assert!(schedule(count, gap).is_err(), "{count} {gap}");
+        }
+        for (count, gap, ms) in [("0", "0", 0), ("1", "2", 2000), ("20", "0.5", 500), ("3", "0", 0)] {
+            assert_eq!(schedule(count, gap).unwrap(), (count.parse().unwrap(), Duration::from_millis(ms)));
+        }
+    }
 }
