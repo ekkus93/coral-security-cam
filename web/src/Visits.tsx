@@ -9,11 +9,11 @@ function Player({ visit, close, deleted }: { visit: Visit; close: () => void; de
   const [asking, setAsking] = useState(false)
   useEffect(() => { dialog.current?.showModal() }, [])
   const base = `/api/visits/${visit.id}`
-  const name = new Date(visit.id).toISOString().slice(0, 19).replaceAll(':', '-')
+  const name = new Date(visit.start).toISOString().slice(0, 19).replaceAll(':', '-')
   return (
     <dialog ref={dialog} onClose={close} aria-labelledby="visit-title">
       <div className="heading">
-        <h2 id="visit-title">{day(visit.id)}, {clock(visit.id)}</h2>
+        <h2 id="visit-title">{day(visit.start)}, {clock(visit.start)}</h2>
         <button className="round" aria-label="Close" onClick={() => dialog.current?.close()}><Icon name="close" /></button>
       </div>
       {visit.clip_seconds
@@ -21,7 +21,7 @@ function Player({ visit, close, deleted }: { visit: Visit; close: () => void; de
             onError={() => setError("This browser can't play the clip. Try downloading it.")} />
         : <img src={`${base}/snapshot.jpg`} alt="Snapshot of the visit" />}
       <p>
-        {people(visit.people)}, {visit.end ? span(visit.end - visit.id) : 'still here'}
+        {people(visit.people)}, {visit.end ? span(visit.end - visit.start) : 'still here'}
         {visit.clip_seconds ? `. Clip: ${span(visit.clip_seconds * 1000)}` : !visit.end ? '. If there is a clip, it appears after the visit.' : visit.saving ? '. The clip is still being saved.' : '. No clip.'}
       </p>
       <p role="alert" className="error">{error}</p>
@@ -50,13 +50,19 @@ export function Visits({ refresh }: { refresh?: number }) {
   const [replies] = useState(newest)
   const load = useCallback(() => {
     const current = replies.ask()
-    api<Visit[]>('GET', 'visits').then(v => { if (current()) { setVisits(v); setError('') } }, e => { if (current()) setError(message(e)) })
+    // gives up after a minute, so that a lost request can't hold back the timer for ever
+    api<Visit[]>('GET', 'visits', undefined, 60_000).then(v => { if (current()) { setVisits(v); setError('') } }, e => { if (current()) setError(message(e)) })
   }, [replies])
-  // `refresh` changes with the list; the timer is for a lost connection
-  useEffect(() => { load(); const t = setInterval(load, 10_000); return () => clearInterval(t) }, [load, refresh])
+  // `refresh` changes with the list and asks at once; the timer is for a lost connection
+  // and waits for a slow reply, which a new request would make too old
+  useEffect(() => {
+    load()
+    const t = setInterval(() => { if (!replies.pending()) load() }, 10_000)
+    return () => clearInterval(t)
+  }, [load, replies, refresh])
   useEffect(() => replies.forget, [replies])
   const chosen = visits?.find(v => v.id === open)
-  const days = Map.groupBy(visits ?? [], v => day(v.id))
+  const days = Map.groupBy(visits ?? [], v => day(v.start))
   return (
     <section aria-label="Visits" className="visits">
       <h2>Visits</h2>
@@ -71,8 +77,8 @@ export function Visits({ refresh }: { refresh?: number }) {
                 <button onClick={() => setOpen(v.id)}>
                   <img src={`/api/visits/${v.id}/snapshot.jpg`} alt="" loading="lazy" />
                   <span>
-                    <strong>{clock(v.id)}{v.end && clock(v.end) !== clock(v.id) ? `–${clock(v.end)}` : ''}</strong>
-                    <span>{people(v.people)}, {!v.end ? 'still here' : span(v.end - v.id) + (v.saving ? ', saving the clip…' : '')}</span>
+                    <strong>{clock(v.start)}{v.end && clock(v.end) !== clock(v.start) ? `–${clock(v.end)}` : ''}</strong>
+                    <span>{people(v.people)}, {!v.end ? 'still here' : span(v.end - v.start) + (v.saving ? ', saving the clip…' : '')}</span>
                   </span>
                 </button>
               </li>
@@ -82,8 +88,8 @@ export function Visits({ refresh }: { refresh?: number }) {
       ))}
       {chosen && <Player key={chosen.id} visit={chosen} close={() => setOpen(undefined)} deleted={() => {
         setOpen(undefined)
-        replies.forget()
         setVisits(visits => visits?.filter(v => v.id !== chosen.id))
+        // asking again also makes any reply still on its way too old
         load()
       }} />}
     </section>

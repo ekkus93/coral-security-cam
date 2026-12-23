@@ -1,16 +1,18 @@
 /**
- * Replies can arrive in another order than they were asked for. `ask` gives a
- * function that tells, when a reply arrives, whether it is newer than all
- * before it. `forget` makes everything asked so far too old, as after a change.
+ * Only the latest request issued counts. `ask` gives a function to call when
+ * its reply arrives, which tells whether nothing has been asked since. A reply
+ * that counts ends the wait, so `pending` says whether the latest request is
+ * still out. `forget` drops everything asked so far, as on leaving the page.
  */
 export function newest() {
   let asked = 0
-  let known = 0
+  let answered = 0
   return {
     ask: () => {
       const mine = ++asked
-      return () => mine > known && (known = mine) > 0
+      return () => mine === asked && (answered = mine) > 0
     },
-    forget: () => { known = asked },
+    pending: () => asked > answered,
+    forget: () => { answered = ++asked },
   }
 }

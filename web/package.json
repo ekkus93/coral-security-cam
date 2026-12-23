@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",
-    "test": "node --test"
+    "test": "TZ=UTC vitest run"
   },
   "dependencies": {
     "@fontsource-variable/google-sans-flex": "^5.3.5",
@@ -13,10 +13,14 @@
   },
   "devDependencies": {
     "@material-symbols/svg-400": "^0.51.0",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.4.0",
+    "jsdom": "^31.3.0",
     "typescript": "^7.1.2",
-    "vite": "^8.4.5"
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
   }
 }

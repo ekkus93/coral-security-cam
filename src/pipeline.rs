@@ -8,10 +8,11 @@ use crate::{
     detect::{Detection, Detector},
     gate::{Gate, Period, Stamp, allowed},
     mail::{CLIP_SECONDS, Mail},
-    mp4::{Mp4Writer, Sample, TIMESCALE, sample_from_annex_b},
+    mp4::{Mp4Writer, Sample, TIMESCALE, sample_from_annex_b, sync_dir},
     settings::{Settings, write_atomic},
     setup::Setup,
     sysinfo::temperature,
+    usage::Refused,
     visits::{Change, Count, Crowd, Presence, Store, Visit},
 };
 use openh264::{
@@ -120,14 +121,15 @@ pub struct App {
 }
 
 impl App {
-    /// Reads what is stored, and completes what the last stop interrupted.
+    /// Reads what is stored. Call `recover` for what the last stop interrupted.
     pub fn open(data: PathBuf) -> Result<Self> {
         let settings = Settings::load(&data.join("settings.json"))?;
+        let store = Store::open(&data.join("visits"))?;
         let app = Self {
             gate: Gate::new(&settings),
-            store: Store::open(&data.join("visits"), daily_bytes(&settings))?,
+            mail: Mail::open(&data, store.shared.clone())?,
+            store,
             settings: settings.into(),
-            mail: Mail::open(&data)?,
             setup: Default::default(),
             status: watch::channel(Status::default()).0,
             live: watch::channel(Arc::default()).0,
@@ -137,6 +139,18 @@ impl App {
         };
         app.mail.resume(&app.store.list(), now_ms());
         Ok(app)
+    }
+
+    /// Repairs clips, which can take a while, and sends those that had to wait.
+    /// Call it now and then.
+    pub fn recover(&self) {
+        let daily = daily_bytes(&self.settings.read().unwrap());
+        let ready = self.store.recover(daily);
+        self.mail.resume(&self.store.list().into_iter().filter(|v| ready.contains(&v.id)).collect::<Vec<_>>(), now_ms());
+    }
+
+    fn clip_ready(&self, id: i64) {
+        if let Err(e) = self.mail.clip_ready(id) { eprintln!("can't queue the clip of visit {id}: {e}") }
     }
 }
 
@@ -387,10 +401,10 @@ impl<'a> Watcher<'a> {
         match e.presence.update(now, count > 0, settings.empty_after) {
             Some(Change::Left) => { self.finish(); return Ok(()) }
             Some(Change::Arrived) => {
-                let mut visit = Visit { id: now, end: None, people: steady_count.max(1), clip_seconds: None, saving: true, key: 0 };
                 app.store.cleanup(settings.storage_mb);
-                visit.id = app.store.add(visit.clone())?;
-                let id = visit.id;
+                let people = steady_count.max(1);
+                let id = app.store.begin(now, people)?;
+                let visit = Visit { id, start: now, people, ..Visit::default() };
                 let reported = app.mail.arrived(id).unwrap_or_else(|e| { eprintln!("can't queue the email for visit {id}: {e}"); false });
                 self.record.send(Record::Start(id, f.period))?;
                 e.running = Some(Running { crowd: Crowd::new(now, visit.people), visit, best: 0.0, reported });
@@ -400,7 +414,7 @@ impl<'a> Watcher<'a> {
         let Some(r) = &mut e.running else { return Ok(()) };
         let id = r.visit.id;
         // keep the clearest picture of the first ten seconds
-        if best > r.best + BETTER && now - id < 10_000 {
+        if best > r.best + BETTER && now - r.visit.start < 10_000 {
             r.best = best;
             let dir = app.store.path(id);
             save_picture(&dir.join("snapshot.jpg"), &self.enc.encode(&f.data, WIDTH, HEIGHT)?);
@@ -427,7 +441,7 @@ impl<'a> Watcher<'a> {
         // the recorder is only gone if everything is about to stop
         let _ = self.record.send(Record::Stop);
         // the clock may have been set back meanwhile
-        let end = self.evidence.presence.last_seen.max(r.visit.id);
+        let end = self.evidence.presence.last_seen.max(r.visit.start);
         if let Err(e) = self.app.store.update(r.visit.id, |s| { s.end = Some(end); s.people = r.visit.people }) { self.problem(&*e) }
         let limit = self.app.settings.read().unwrap().storage_mb;
         self.app.store.cleanup(limit);
@@ -630,20 +644,27 @@ struct Clip { id: i64, writer: Mp4Writer, stopped: bool, mailed: bool }
 type Stopped = (Pause, crate::Error);
 
 /// Writes a chunk if the daily limit and the free space allow it.
-fn write_chunk(app: &App, w: &mut Mp4Writer, samples: &[Sample], sets: &(Vec<u8>, Vec<u8>)) -> std::result::Result<(), Stopped> {
+fn write_chunk(app: &App, id: i64, w: &mut Mp4Writer, samples: &[Sample], sets: &(Vec<u8>, Vec<u8>)) -> std::result::Result<(), Stopped> {
     let storage = |e| (Pause::Storage, e);
     let part = w.prepare(samples, sets).map_err(storage)?;
     let now = now_ms();
     let limit = daily_bytes(&app.settings.read().unwrap());
-    if app.store.usage.recent(now) + part.size() > limit { return Err((Pause::DailyLimit, "the daily limit is reached".into())) }
-    if !app.store.room_for(part.size() + SPARE) { return Err(storage("there isn't enough free space".into())) }
     let size = part.size();
-    app.store.usage.add(now, size).map_err(storage).inspect_err(|_| app.store.failed())?;
-    w.append(part).map_err(|(written, e)| {
-        app.store.usage.correct(now, size, written);
-        app.store.failed();
-        storage(e)
+    if !app.store.room_for(size + SPARE) { return Err(storage("there isn't enough free space".into())) }
+    let ticket = app.store.usage.reserve(now, size, limit, id, w.size() as i64).map_err(|e| match e {
+        Refused::Limit => (Pause::DailyLimit, "the daily limit is reached".into()),
+        Refused::Failed(e) => { app.store.failed(); storage(e) }
     })?;
+    match w.append(part) {
+        Ok(_) => app.store.usage.settle(ticket, size),
+        Err((written, e)) => {
+            // first, as the clip tells what was written until then
+            app.store.usage.settle(ticket, written);
+            w.trim();
+            app.store.failed();
+            return Err(storage(e));
+        }
+    }
     app.store.worked();
     Ok(())
 }
@@ -651,7 +672,6 @@ fn write_chunk(app: &App, w: &mut Mp4Writer, samples: &[Sample], sets: &(Vec<u8>
 /// A clip that can't go on keeps what it has; the next visit tries again.
 fn write_clips(app: &App, rx: &mpsc::Receiver<Write>) -> Result<()> {
     let mut clip: Option<Clip> = None;
-    let ready = |id| if let Err(e) = app.mail.clip_ready(id) { eprintln!("can't queue the clip of visit {id}: {e}") };
     for msg in rx {
         match msg {
             Write::Open(id) => {
@@ -661,46 +681,58 @@ fn write_clips(app: &App, rx: &mpsc::Receiver<Write>) -> Result<()> {
             Write::Chunk(encoded) => {
                 let (samples, sets) = encoded.recv()??;
                 let Some(c) = clip.as_mut().filter(|c| !c.stopped) else { continue };
-                if let Err((why, e)) = write_chunk(app, &mut c.writer, &samples, &sets) {
+                if let Err((why, e)) = write_chunk(app, c.id, &mut c.writer, &samples, &sets) {
                     eprintln!("the clip of visit {} ends early: {e}", c.id);
                     c.stopped = true;
                     app.capture.lock().unwrap().stopped = Some((c.id, why));
                 }
                 if !c.mailed && c.writer.seconds() >= CLIP_SECONDS {
-                    match c.writer.sync() {
-                        Ok(()) => { c.mailed = true; ready(c.id) }
+                    match c.writer.sync().and_then(|_| Ok(sync_dir(&app.store.path(c.id))?)) {
+                        Ok(()) => {
+                            c.mailed = true;
+                            app.store.shared.set_early(c.id, Some(c.writer.size()));
+                            app.clip_ready(c.id);
+                        }
                         // then it is sent when the clip is complete
                         Err(e) => eprintln!("can't sync the clip of visit {}: {e}", c.id),
                     }
                 }
             }
-            Write::Close => if let Some(c) = clip.take() { close(app, c, ready) },
+            Write::Close => if let Some(c) = clip.take() { close(app, c) },
         }
     }
     Ok(())
 }
 
-/// Completes a clip. It is only shown or sent once it is safely stored.
-fn close(app: &App, Clip { id, writer, mailed, .. }: Clip, ready: impl Fn(i64)) {
-    let path = app.store.path(id).join("clip.mp4");
-    let seconds = match writer.finish().or_else(|e| {
-        eprintln!("can't finish the clip of visit {id}, trying to repair it: {e}");
-        app.store.failed();
+/// Completes a clip. It is only shown or sent once it is safely stored; until
+/// then `App::recover` goes on trying.
+fn close(app: &App, Clip { id, writer, .. }: Clip) {
+    let path = app.store.path(id);
+    app.store.shared.set_early(id, None);
+    let finished = writer.finish().and_then(|seconds| {
+        app.store.usage.flush();
+        // what can't be played is kept for a rescue by hand
+        let clip = path.join("clip.mp4");
+        if std::fs::metadata(&clip).is_ok_and(|m| m.len() == 0) { let _ = std::fs::remove_file(&clip); }
+        sync_dir(&path)?;
+        Ok(seconds)
+    });
+    let stored = match finished {
+        Ok(seconds) => {
+            let seconds = (seconds > 0.0).then_some(seconds);
+            if let Err(e) = app.store.update(id, |v| (v.clip_seconds, v.saving) = (seconds, false)) { eprintln!("can't save visit {id}: {e}") }
+            seconds.is_some()
+        }
         // what can still be read may not be on the disk, so a check isn't enough
-        let daily = daily_bytes(&app.settings.read().unwrap());
-        app.store.rewrite(id, daily).map(Option::unwrap_or_default)
-    }) {
-        Ok(seconds) => seconds,
-        // the visit stays as it is until the next start
-        Err(e) => { eprintln!("can't repair the clip of visit {id}: {e}"); return }
+        Err(e) => {
+            eprintln!("can't finish the clip of visit {id}, trying to repair it: {e}");
+            app.store.failed();
+            let daily = daily_bytes(&app.settings.read().unwrap());
+            app.store.repair_now(id, daily)
+        }
     };
-    // what can't be played is kept for a rescue by hand
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) { let _ = std::fs::remove_file(&path); }
-    // if this can't be saved, the next start does it
-    if let Err(e) = app.store.update(id, |v| { v.clip_seconds = (seconds > 0.0).then_some(seconds); v.saving = false }) {
-        eprintln!("can't save visit {id}: {e}");
-    }
-    if !mailed && seconds > 0.0 { ready(id) }
+    // asking again is harmless
+    if stored { app.clip_ready(id) }
 }
 
 #[cfg(test)]
@@ -729,7 +761,7 @@ mod tests {
             w.write_chunk(&samples, &sets).unwrap();
         }
         assert!((w.finish().unwrap() - 90.0 * 0.067).abs() < 0.01);
-        std::fs::write(crate::test_dir().join("clip-test-short.mp4"), crate::mp4::first_seconds(&path, 3.0).unwrap().unwrap()).unwrap();
+        std::fs::write(crate::test_dir().join("clip-test-short.mp4"), crate::mp4::first_seconds(&path, 3.0, None).unwrap().unwrap()).unwrap();
     }
 
     fn app(name: &str) -> App {
@@ -737,8 +769,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         let settings = Settings::default();
+        let store = Store::recovered(&data.join("visits"), u64::MAX).unwrap();
         App {
-            gate: Gate::new(&settings), settings: settings.into(), store: Store::open(&data.join("visits"), u64::MAX).unwrap(), mail: Mail::open(&data).unwrap(),
+            gate: Gate::new(&settings), settings: settings.into(), mail: Mail::open(&data, store.shared.clone()).unwrap(), store,
             setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, capture: Default::default(), stop: Default::default(),
         }
     }
@@ -827,10 +860,11 @@ mod tests {
         assert!(app.store.list().is_empty() && !app.data.join("last-alert").exists() && rx.try_recv().is_err());
 
         // someone comes, and stays there during a pause
+        let start = |id| app.store.list().iter().find(|v| v.id == id).unwrap().start;
         let t = t + 60_000;
         for i in 0..5 { w.see(&day, &person(), t + i * 200).unwrap() }
-        assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 1)) if id == t + 400));
-        assert_eq!((app.status.borrow().visit, app.status.borrow().pause), (Some(t + 400), None));
+        assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 1)) if start(id) == t + 400));
+        assert_eq!((app.status.borrow().visit.map(start), app.status.borrow().pause), (Some(t + 400), None));
         set(false, t + 1000);
         // a late picture must not continue the visit
         w.see(&day, &person(), t + 1000).unwrap();
@@ -841,7 +875,7 @@ mod tests {
         w.see(&later, &person(), t + 2200).unwrap();
         assert!(rx.try_recv().is_err(), "one or two sightings aren't enough");
         w.see(&later, &person(), t + 2400).unwrap();
-        assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 3)) if id == t + 2400));
+        assert!(matches!(rx.try_recv(), Ok(Record::Start(id, 3)) if start(id) == t + 2400));
         // the clock is set back, then the guided setup pauses
         for i in 0..3 { w.see(&later, &person(), t - 5000 + i).unwrap() }
         app.gate.set_setup(true, t);
@@ -851,8 +885,8 @@ mod tests {
 
         let visits = app.store.list();
         assert_eq!(visits.len(), 2);
-        assert!(visits.iter().all(|v| v.end.is_some_and(|e| e >= v.id)), "{visits:?}");
-        for (v, level) in visits.iter().map(|v| (v.id, if v.id == t + 400 { 200u8 } else { 120 })) {
+        assert!(visits.iter().all(|v| v.end.is_some_and(|e| e >= v.start)), "{visits:?}");
+        for (v, level) in visits.iter().map(|v| (v.id, if v.start == t + 400 { 200u8 } else { 120 })) {
             let picture = turbojpeg::decompress(&std::fs::read(app.store.path(v).join("snapshot.jpg")).unwrap(), turbojpeg::PixelFormat::GRAY).unwrap();
             assert!(picture.pixels.iter().all(|p| p.abs_diff(level) < 4));
         }
@@ -863,7 +897,7 @@ mod tests {
         let app = app("delete-test");
         app.mail.save(crate::mail::Config { enabled: true, gap: 0, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), ..Default::default() }).unwrap();
         for id in [1000, 2000] {
-            app.store.add(Visit { id, end: Some(id), people: 1, clip_seconds: Some(1.0), saving: false, key: 0 }).unwrap();
+            app.store.add(Visit { id, end: Some(id), people: 1, clip_seconds: Some(1.0), saving: false, key: 0, start: 0 }).unwrap();
             app.mail.arrived(id).unwrap();
             app.mail.clip_ready(id).unwrap();
             app.mail.more(id, id + 9, 2, &[0; 2 << 20]).unwrap();
@@ -973,7 +1007,7 @@ mod tests {
         };
         // the free space before each chunk; returns the clip's length
         let clip = |id: i64, space: &[u64]| {
-            app.store.add(Visit { id, end: None, people: 1, clip_seconds: None, saving: true, key: 0 }).unwrap();
+            app.store.add(Visit { id, end: None, people: 1, clip_seconds: None, saving: true, key: 0, start: 0 }).unwrap();
             let (tx, rx) = mpsc::channel();
             thread::scope(|s| {
                 let app = &app;
@@ -988,7 +1022,7 @@ mod tests {
             assert!(!v.saving);
             let path = app.store.path(id).join("clip.mp4");
             assert_eq!(v.clip_seconds.is_some(), path.exists());
-            if path.exists() { assert_eq!(crate::mp4::repair(&path).unwrap(), v.clip_seconds) }
+            if path.exists() { let f = crate::mp4::inspect(&path).unwrap().unwrap(); assert!(f.complete && Some(f.seconds) == v.clip_seconds) }
             v.clip_seconds
         };
         let (much, full) = (1 << 40, 300 << 20);
@@ -1153,8 +1187,9 @@ mod tests {
             assert_eq!(arrive(&app), (false, Some(Pause::Storage)));
             mode(0o600);
             app.store.retry(Duration::ZERO);
-            app.store.update(app.store.list()[0].id, |v| (v.end, v.saving) = (Some(i64::MAX), false)).unwrap();
-            assert!(!app.store.troubled() && app.store.delete(app.store.list()[0].id).unwrap());
+            let id = app.store.list()[0].id;
+            app.store.update(id, |v| (v.end, v.saving) = (Some(i64::MAX), false)).unwrap();
+            assert!(!app.store.troubled() && app.store.delete(id).unwrap());
             assert_eq!(arrive(&app), (true, None));
         }
         // other files can be written, but not the usage log
@@ -1180,47 +1215,48 @@ mod tests {
     fn a_clip_that_cannot_be_finished_stays_pending() {
         use std::os::unix::fs::PermissionsExt;
         let app = app("pending-test");
-        let sent = AtomicUsize::new(0);
-        let ready = |_| { sent.fetch_add(1, Relaxed); };
-        for id in 1..=3 { app.store.add(Visit { id, end: Some(id), saving: true, ..Visit::default() }).unwrap(); }
+        app.mail.save(crate::mail::Config { enabled: true, gap: 0, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), ..Default::default() }).unwrap();
+        let sent = || std::fs::read_dir(app.data.join("outbox")).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with("-b.json")).count();
+        let add = |id| { app.store.add(Visit { id, end: Some(id), saving: true, ..Visit::default() }).unwrap(); app.mail.arrived(id).unwrap(); };
+        for id in 1..=3 { add(id) }
         let state = |id| { let v = app.store.list().into_iter().find(|v| v.id == id).unwrap(); (v.clip_seconds, v.saving) };
-        close(&app, two_seconds(&app, 1), ready);
+        close(&app, two_seconds(&app, 1));
         assert!(state(1) == (Some(2.0), false) && !app.store.troubled());
         // failed, but repairing works
         let mut c = two_seconds(&app, 2);
         c.writer.break_file();
-        close(&app, c, ready);
-        assert!(state(2) == (Some(2.0), false) && app.store.troubled() && sent.load(Relaxed) == 2);
+        close(&app, c);
+        assert!(state(2) == (Some(2.0), false) && app.store.troubled() && sent() == 2);
         // a failed sync isn't forgotten, although everything looks right; the
         // rewritten file replaces the one that may not be on the disk
         use std::os::unix::fs::MetadataExt;
-        app.store.add(Visit { id: 4, end: Some(4), saving: true, ..Visit::default() }).unwrap();
+        add(4);
         let mut c = two_seconds(&app, 4);
         let file = app.store.path(4).join("clip.mp4");
         let first = std::fs::metadata(&file).unwrap().ino();
         c.writer.fail_sync();
-        close(&app, c, ready);
-        assert!(state(4) == (Some(2.0), false) && sent.load(Relaxed) == 3 && std::fs::metadata(&file).unwrap().ino() != first);
+        close(&app, c);
+        assert!(state(4) == (Some(2.0), false) && sent() == 3 && std::fs::metadata(&file).unwrap().ino() != first);
         // and stays pending if that can't be written
-        app.store.add(Visit { id: 5, end: Some(5), saving: true, ..Visit::default() }).unwrap();
+        add(5);
         let mut c = two_seconds(&app, 5);
         c.writer.fail_sync();
         let block = app.store.path(5).join("clip.tmp");
         std::fs::create_dir(&block).unwrap();
-        close(&app, c, ready);
+        close(&app, c);
         assert!(state(5) == (None, true) && !app.store.delete(5).unwrap());
-        for _ in 0..2 { assert!(!Store::open(&app.data.join("visits"), u64::MAX).unwrap().has_clip(5)) }
+        for _ in 0..2 { assert!(!Store::recovered(&app.data.join("visits"), u64::MAX).unwrap().has_clip(5)) }
         std::fs::remove_dir(&block).unwrap();
-        for _ in 0..2 { assert!(Store::open(&app.data.join("visits"), u64::MAX).unwrap().has_clip(5)) }
+        for _ in 0..2 { assert!(Store::recovered(&app.data.join("visits"), u64::MAX).unwrap().has_clip(5)) }
         // that fails too
         let mut c = two_seconds(&app, 3);
         c.writer.break_file();
         let mode = |m| std::fs::set_permissions(app.store.path(3).join("clip.mp4"), std::fs::Permissions::from_mode(m)).unwrap();
         mode(0);
-        close(&app, c, ready);
-        assert!(state(3) == (None, true) && !app.store.has_clip(3) && !app.store.delete(3).unwrap() && sent.load(Relaxed) == 3);
+        close(&app, c);
+        assert!(state(3) == (None, true) && !app.store.has_clip(3) && !app.store.delete(3).unwrap() && sent() == 3);
         mode(0o600);
-        let store = Store::open(&app.data.join("visits"), u64::MAX).unwrap();
+        let store = Store::recovered(&app.data.join("visits"), u64::MAX).unwrap();
         assert!(store.has_clip(3) && store.has_clip(2));
     }
 
@@ -1229,7 +1265,7 @@ mod tests {
         let data = app("resume-test").data;
         let clips = || std::fs::read_dir(data.join("outbox")).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with("-b.json")).count();
         let on = crate::mail::Config { enabled: true, gap: 15, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), ..Default::default() };
-        let start = || App::open(data.clone()).unwrap();
+        let start = || { let a = App::open(data.clone()).unwrap(); a.recover(); a };
         let a = start();
         a.mail.save(on.clone()).unwrap();
         let now = now_ms();
@@ -1267,38 +1303,62 @@ mod tests {
     /// Needs a small file system of its own; see scripts/test-full-disk.sh.
     const SMALL_DISK: u64 = 8 << 20;
 
-    /// Whether this is a file system of its own, in memory and of the expected
-    /// size. Anything else must not be filled.
-    fn is_small_disk(dir: &std::path::Path) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        let device = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-        let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: statfs fills the struct on success; the path is a C string.
+    /// Opens a directory if it is the root of an empty file system in memory, of
+    /// the expected size, that nobody else can see. Anything else must not be
+    /// filled. What is checked is what is open, so use it through `/proc/self/fd`:
+    /// another directory with the same name later on changes nothing then.
+    fn small_disk(dir: &std::path::Path) -> Option<std::fs::File> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        if !dir.is_absolute() { return None }
+        let f = std::fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(dir).ok()?;
+        let fd = f.as_raw_fd();
+        // SAFETY: fstatfs fills the struct on success.
         let fs = unsafe {
             let mut s: libc::statfs = std::mem::zeroed();
-            if libc::statfs(path.as_ptr(), &mut s) != 0 { return false }
+            if libc::fstatfs(fd, &mut s) != 0 { return None }
             s
         };
-        dir.is_absolute() && dir.parent().is_some_and(|p| device(p) != device(dir))
-            && fs.f_type as i64 == 0x0102_1994 && fs.f_blocks as u64 * fs.f_bsize as u64 == SMALL_DISK
+        if fs.f_type as i64 != 0x0102_1994 || fs.f_blocks as u64 * fs.f_bsize as u64 != SMALL_DISK { return None }
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+        let id = info.lines().find_map(|l| l.strip_prefix("mnt_id:"))?.trim().to_string();
+        // number, parent, device, root in it, where it is, options, tags, "-", type
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        let mounts: Vec<Vec<&str>> = mounts.lines().map(|l| l.split(' ').collect()).collect();
+        let m = mounts.iter().find(|m| m[0] == id)?;
+        let place = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+        let private = m.get(6) == Some(&"-") && m.get(7) == Some(&"tmpfs");
+        let once = mounts.iter().filter(|o| o[2] == m[2]).count() == 1;
+        let empty = std::fs::read_dir(format!("/proc/self/fd/{fd}")).ok()?.next().is_none();
+        (private && once && empty && m[3] == "/" && std::path::Path::new(m[4]) == place).then_some(f)
     }
 
     #[test]
     fn only_fills_the_small_disk() {
-        for dir in [&*crate::test_dir(), "/dev/shm".as_ref(), "/".as_ref(), "/proc".as_ref(), "/not/there".as_ref()] { assert!(!is_small_disk(dir), "{}", dir.display()) }
+        for dir in [&*crate::test_dir(), "/dev/shm".as_ref(), "/".as_ref(), "/proc".as_ref(), "/not/there".as_ref(), "tmp".as_ref()] { assert!(small_disk(dir).is_none(), "{}", dir.display()) }
     }
 
     #[test]
     #[ignore]
     fn works_on_a_full_disk() {
-        let data = PathBuf::from(std::env::var("SMALL_DISK").expect("SMALL_DISK isn't set"));
-        assert!(is_small_disk(&data), "{} isn't the disk made by scripts/test-full-disk.sh", data.display());
+        use std::os::fd::AsRawFd;
+        let dir = PathBuf::from(std::env::var("SMALL_DISK").expect("SMALL_DISK isn't set"));
+        let disk = small_disk(&dir).unwrap_or_else(|| panic!("{} isn't the disk made by scripts/test-full-disk.sh", dir.display()));
+        let data = PathBuf::from(format!("/proc/self/fd/{}", disk.as_raw_fd()));
+        // a directory on it, a link to it, and the disk once it was used
+        std::fs::create_dir(data.join("inside")).unwrap();
+        std::os::unix::fs::symlink(&dir, data.join("link")).unwrap();
+        for d in [dir.join("inside"), dir.join("link"), dir.clone()] { assert!(small_disk(&d).is_none(), "{}", d.display()) }
+        std::fs::remove_dir(data.join("inside")).unwrap();
+        std::fs::remove_file(data.join("link")).unwrap();
+        assert!(small_disk(&dir).is_some());
         // pretends to have space, so that writing itself fails
         let open = || { let mut a = App::open(data.clone()).unwrap(); a.store = Store::with_free(&data.join("visits"), Box::new(|_| Ok(1 << 40))).unwrap(); a };
         let record = |app: &App, id: i64, chunks: usize| {
             app.store.add(Visit { id, saving: true, ..Visit::default() }).unwrap();
             let (tx, rx) = mpsc::channel();
             tx.send(Write::Open(id)).unwrap();
+            // hardly more than the disk holds, even if nothing stopped it
+            assert!(chunks as u64 * 400_000 <= SMALL_DISK + 400_000);
             for _ in 0..chunks {
                 let (reply, chunk) = mpsc::channel();
                 reply.send(Ok((vec![Sample { data: vec![7; 400_000], key: true, duration: 90_000 }], (vec![0x67, 66, 0, 31], vec![0x68, 1])))).unwrap();
@@ -1311,8 +1371,8 @@ mod tests {
             app.store.list().into_iter().find(|v| v.id == id).unwrap().clip_seconds
         };
         let app = open();
-        let seconds = record(&app, 1, 100).unwrap();
-        assert!(seconds > 5.0 && seconds < 90.0 && app.store.troubled() && app.capture.lock().unwrap().stopped == Some((1, Pause::Storage)));
+        let seconds = record(&app, 1, 21).unwrap();
+        assert!(seconds > 5.0 && seconds < 21.0 && app.store.troubled() && app.capture.lock().unwrap().stopped == Some((1, Pause::Storage)));
         let used = app.store.usage.recent(now_ms());
         assert!(used >= std::fs::metadata(app.store.path(1).join("clip.mp4")).unwrap().len());
         drop(app);
@@ -1321,8 +1381,9 @@ mod tests {
         let mut f = std::fs::File::create(&filler).unwrap();
         let mut left = SMALL_DISK;
         for size in [1 << 16, 1] {
-            while let Ok(n) = std::io::Write::write(&mut f, &vec![0; size]) { left = left.checked_sub(n as u64).expect("more than fits on the disk") }
+            while left > 0 && let Ok(n) = std::io::Write::write(&mut f, &vec![0; size.min(left as usize)]) { left -= n as u64 }
         }
+        assert!(left > 0, "the disk wasn't full");
         std::fs::remove_file(data.join("visits/check")).unwrap_err();
 
         let app = App::open(data.clone()).unwrap();

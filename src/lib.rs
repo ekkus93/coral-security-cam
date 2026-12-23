@@ -7,6 +7,7 @@ pub mod mp4;
 pub mod pipeline;
 pub mod schedule;
 pub mod settings;
+pub mod shared;
 pub mod setup;
 pub mod sysinfo;
 pub mod usage;

@@ -88,6 +88,9 @@ fn run(data: PathBuf, tflite: String, model: String, listen: SocketAddr, camera:
     let app = Arc::new(App::open(data)?);
     let router = web::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
     // if any part fails, stop everything; the service manager starts it again
+    let repair_app = app.clone();
+    // large clips take a while, and the website needn't wait for that
+    thread::spawn(move || loop { repair_app.recover(); thread::sleep(std::time::Duration::from_secs(60)) });
     let mail_app = app.clone();
     thread::spawn(move || mail_app.mail.run());
     let pipeline_app = app.clone();

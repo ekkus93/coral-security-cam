@@ -129,7 +129,8 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     f.write_all(data)?;
     f.sync_all()?;
     fs::rename(&tmp, path)?;
-    Ok(())
+    // so that the new content survives a power cut
+    Ok(crate::mp4::sync_dir(path.parent().ok_or("no directory")?)?)
 }
 
 #[cfg(test)]
