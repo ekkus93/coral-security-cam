@@ -16,9 +16,10 @@ def results(model, skip=(), counts={}, time=True):
     return '\n'.join(lines) + '\n'
 
 class Score(unittest.TestCase):
-    def run_it(self, text):
+    def run_it(self, text, change={}):
         with tempfile.TemporaryDirectory() as d:
             truth = {f'{g}-{i}.jpg': [[0.04, 0.27, 0.99, 0.93]] for g in ('coco-far', 'coco-middle', 'coco-near') for i in range(25)}
+            truth.update(change)
             with open(f'{d}/truth.json', 'w') as f: json.dump(truth, f)
             with open(f'{d}/r.tsv', 'w') as f: f.write(text)
             r = subprocess.run([sys.executable, f'{HERE}/score_models.py', f'{d}/truth.json', f'{d}/r.tsv'], capture_output=True, text=True)
@@ -52,6 +53,17 @@ class Score(unittest.TestCase):
         r = self.run_it('\n'.join(l.replace('0.800 ', 'x ') if '\tnearest\t' in l else l for l in good.split('\n')))
         self.assertEqual(r.returncode, 0)
         self.assertTrue('left out m (nearest)' in r.stderr and '(average)' not in r.stderr)
+
+    def test_unknown_people(self):
+        good = results('m')
+        missed = good.replace('0.800 ' + BOX, '', 1).replace('coco-far-0.jpg', 'coco-far-unknown.jpg', 1)
+        for text, change, photo in [(missed, {}, 'coco-far-unknown.jpg')] + [(good, {'coco-near-3.jpg': b}, 'coco-near-3.jpg') for b in ([], None, [[0, 0, 0, 0]], [[0, 0, 1]], [['x', 0, 1, 1]])]:
+            r = self.run_it(text, change)
+            self.assertIn(f'left out m (nearest): no known people in {photo}', r.stderr)
+            self.assertEqual('(average)' in r.stderr, text is good)
+            self.assertEqual(r.returncode, 1 if text is good else 0)
+        # photos without people may be listed as such, or not at all
+        self.assertEqual(self.run_it(good, {f'coco-empty-{i}.jpg': [] for i in range(40)}).stdout, self.run_it(good).stdout)
 
     def test_mixed(self):
         r = self.run_it(results('good') + results('bad', counts={'coco-near': 24}))

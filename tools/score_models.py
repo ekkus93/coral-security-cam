@@ -12,6 +12,10 @@ def iou(a, b):
     if h <= 0 or w <= 0: return 0
     area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
     return h * w / (area(a) + area(b) - h * w)
+def usable(boxes):
+    """Whether there is at least one person, and all of them have a real box."""
+    ok = lambda b: isinstance(b, list) and len(b) == 4 and all(type(x) in (int, float) and math.isfinite(x) for x in b) and b[0] < b[2] and b[1] < b[3]
+    return isinstance(boxes, list) and len(boxes) > 0 and all(map(ok, boxes))
 scores, ms, seen = defaultdict(lambda: defaultdict(list)), {}, set()
 photos, bad = set(), defaultdict(list)
 for path in sys.argv[2:]:
@@ -34,6 +38,9 @@ for path in sys.argv[2:]:
             if not all(len(d) == 5 and all(map(math.isfinite, d)) and 0 <= d[0] <= 1 for d in dets): raise ValueError
         except ValueError:
             bad[model, method].append(f'unusable detection in {photo}')
+            continue
+        if group in ('coco-far', 'coco-middle', 'coco-near') and not usable(truth.get(photo)):
+            bad[model, method].append(f'no known people in {photo}')
             continue
         people = OWN_PERSON if group == 'own-people' else truth.get(photo, [])
         if people: dets = [d for d in dets if any(iou(d[1:], t) >= 0.4 for t in people)]
