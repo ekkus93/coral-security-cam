@@ -65,6 +65,9 @@ export function EmailSettings({ describe }: { describe: (text: string) => void }
           <Row label="Also when another person comes in" help="Sent when more people than before stay in view for 10 seconds.">
             <Switch checked={c.more} change={more => set({ more })} />
           </Row>
+          <Row label="Also when the camera can't see the room" help="Sent when it has been covered, or the room too dark, for 5 minutes while visits are being recorded.">
+            <Switch checked={c.covered} change={covered => set({ covered })} />
+          </Row>
           <Row label="Wait between alerts" help="Counts from one visit to the next. Another person coming in is always reported.">
             <input type="number" required min={0} max={1440} value={Number.isNaN(c.gap) ? '' : c.gap}
               onChange={e => set({ gap: e.target.valueAsNumber })} /> <span className="unit">minutes</span>

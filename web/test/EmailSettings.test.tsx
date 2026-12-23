@@ -8,7 +8,7 @@ import { server, type Request } from './server'
 const email: Email = {
   revision: 4, saved: true, has_password: false, waiting: 0, status: { last_sent: null, error: null },
   config: {
-    enabled: false, from: 'camera@example.com', to: ['someone@example.com'], clip: false, more: false, gap: 5,
+    enabled: false, from: 'camera@example.com', to: ['someone@example.com'], clip: false, more: false, covered: false, gap: 5,
     timezone: 'America/Los_Angeles',
   },
 }

@@ -71,6 +71,19 @@ wherever the browser is.
 The Watch page shows "Recording" only while video is being saved, and otherwise
 why it isn't.
 
+### When the camera can't see
+
+If the picture shows next to nothing for 10 seconds, the website says that the camera
+is covered or the room is too dark, instead of calling the room empty. After 5 minutes
+an email says so too, unless that is switched off in the email settings. Only time when
+visits would be recorded counts. There is one email each time this happens, and at most
+one per "Wait between alerts". A waiting one is kept in memory only: after a restart the
+5 minutes begin again.
+
+This isn't noticed if only part of the lens is covered, the picture is blurred but
+still shows large shapes, or the camera has been turned to look at something else. A
+plain wall that fills the picture counts as covered.
+
 ### Storage
 
 To spare the flash storage, video is only written during visits, at most 500 MB

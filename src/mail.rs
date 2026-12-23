@@ -26,6 +26,8 @@ const GIVE_UP_MS: i64 = 48 * 3600 * 1000;
 const PICTURE_WAIT_MS: i64 = 10 * 60_000;
 /// How often to try again what couldn't be written.
 const AGAIN: Duration = Duration::from_secs(20);
+/// Instead of a visit, for an email that isn't about one.
+const NO_VISIT: i64 = -1;
 /// In a visit's directory: that it was reported, and to whom.
 const REPORTED: &str = "mail.json";
 
@@ -40,7 +42,10 @@ pub struct Config {
     pub clip: bool,
     /// Also tell when more people come in during a visit.
     pub more: bool,
-    /// Minutes between two visits that are both reported.
+    /// Also tell when the camera sees nothing for minutes.
+    pub covered: bool,
+    /// Minutes between two visits that are both reported, and between two
+    /// reports that the camera sees nothing.
     pub gap: u32,
     /// Time zone for times in emails, such as America/Los_Angeles.
     pub timezone: String,
@@ -58,7 +63,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: false, from: String::new(), to: vec![], clip: true, more: true, gap: 15, timezone: "UTC".into(), password: String::new(), revision: 0, permits: [0; 3] }
+        Self { enabled: false, from: String::new(), to: vec![], clip: true, more: true, covered: true, gap: 15, timezone: "UTC".into(), password: String::new(), revision: 0, permits: [0; 3] }
     }
 }
 
@@ -75,6 +80,8 @@ impl Config {
         }
         Ok(())
     }
+
+    fn warns(&self) -> bool { self.enabled && self.covered }
 
     /// Takes over the numbers from the settings that this replaces.
     fn follow(&mut self, old: &Config) {
@@ -128,6 +135,11 @@ enum Fate {
     /// Its visit can't be read right now, or isn't the one the email is about.
     Unknown(String),
 }
+
+/// The camera sees nothing. Only kept in memory: after a restart that is
+/// noticed again.
+#[derive(Clone, PartialEq)]
+struct Notice { since: i64, /** When it could see again. */ until: Option<i64>, queued: Instant }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Reported { from: String, to: Vec<String>, /** The clip was queued or isn't wanted. */ clip: bool, /** For the clip. */ #[serde(default)] permit: u64 }
@@ -199,6 +211,10 @@ struct State {
     last: Option<i64>,
     /// The settings are in effect, but the file may not survive a power cut.
     unsynced: bool,
+    /// Waits to be sent.
+    notice: Option<Notice>,
+    /// When the last one was queued.
+    noticed: Option<Instant>,
 }
 
 struct Done {
@@ -247,7 +263,7 @@ impl Mail {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), false),
             Err(e) => return Err(e.into()),
         };
-        let mail = Self { data: data.into(), state: Mutex::new(State { config, saved, status: Status::default(), retry: false, done: HashMap::new(), unqueued: Default::default(), reports: HashMap::new(), last: None, unsynced: false }), changed: Condvar::new(), shared, send };
+        let mail = Self { data: data.into(), state: Mutex::new(State { config, saved, status: Status::default(), retry: false, done: HashMap::new(), unqueued: Default::default(), reports: HashMap::new(), last: None, unsynced: false, notice: None, noticed: None }), changed: Condvar::new(), shared, send };
         // on a full or read-only disk the rest still works, and `cancel` runs
         // again before each email
         let unknown = mail.tidy().unwrap_or_else(|e| { eprintln!("email: can't tidy up: {e}"); 0 });
@@ -268,7 +284,7 @@ impl Mail {
         let revision = config.revision;
         let mut config = serde_json::json!(config);
         for private in ["revision", "permits"] { config.as_object_mut().map(|c| c.remove(private)); }
-        serde_json::json!({ "revision": revision, "saved": s.saved, "config": config, "has_password": has_password, "waiting": self.outbox().map_or(0, |o| o.jobs.iter().chain(&s.unqueued.0).filter(|j| self.fate(&s, j) != Fate::Drop).count()), "status": s.status })
+        serde_json::json!({ "revision": revision, "saved": s.saved, "config": config, "has_password": has_password, "waiting": self.outbox().map_or(0, |o| o.jobs.iter().chain(&s.unqueued.0).filter(|j| self.fate(&s, j) != Fate::Drop).count()) + usize::from(s.notice.is_some()), "status": s.status })
     }
 
     /// Saves an edit of the settings with this revision. Returns false, and
@@ -280,10 +296,10 @@ impl Mail {
         // what happened to the last change has to be certain first
         self.settle_config(&mut s)?;
         if s.config.revision != revision { return Ok(false) }
-        let before = s.config.permits;
+        let before = (s.config.permits, s.config.warns());
         let saved = self.replace(&mut s, new);
         if !in_place(&saved) { return saved.map(|_| true) }
-        let cancels = s.config.permits != before;
+        let cancels = (s.config.permits, s.config.warns()) != before;
         drop(s);
         // others needn't wait for this
         if cancels { self.shared.settle(None) }
@@ -308,6 +324,7 @@ impl Mail {
         // this also cancels what is no longer wanted; the rest is tidying
         let r = self.write_config(&new);
         if !in_place(&r) { return r }
+        if !new.warns() || (&new.from, &new.to) != (&s.config.from, &s.config.to) { s.notice = None }
         (s.config, s.saved, s.unsynced) = (new, true, r.is_err());
         s.status.error = None;
         s.retry = true;
@@ -341,6 +358,27 @@ impl Mail {
             Ok(false) => Err("No test was sent, because the settings were changed just now. Try again.".into()),
             Err(Failure::Later(e) | Failure::Refused(e)) => Err(e.into()),
         }
+    }
+
+    /// The camera has seen nothing since then. Returns false if that isn't
+    /// reported now, because nobody wants it or the last report is too recent.
+    pub fn covered(&self, since: i64) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let gap = Duration::from_secs(u64::from(s.config.gap) * 60);
+        if !s.config.warns() || s.noticed.is_some_and(|t| t.elapsed() < gap) { return false }
+        s.noticed = Some(Instant::now());
+        s.notice = Some(Notice { since, until: None, queued: Instant::now() });
+        self.changed.notify_all();
+        true
+    }
+
+    /// Since when the waiting report says that nothing is seen, and until when.
+    #[cfg(test)]
+    pub fn notice(&self) -> Option<(i64, Option<i64>)> { self.state.lock().unwrap().notice.as_ref().map(|n| (n.since, n.until)) }
+
+    /// It can see again. The report says so if it is still waiting.
+    pub fn uncovered(&self, now: i64) {
+        if let Some(n) = &mut self.state.lock().unwrap().notice { n.until.get_or_insert(now); }
     }
 
     /// Someone came in. Queues the alert unless the last one was too recent;
@@ -714,9 +752,42 @@ impl Mail {
         }
     }
 
+    /// Sends the report that the camera sees nothing. False if none is waiting.
+    fn send_notice(&self) -> Result<bool> {
+        let (config, notice) = {
+            let mut s = self.state.lock().unwrap();
+            if s.notice.as_ref().is_some_and(|n| n.queued.elapsed() > Duration::from_millis(GIVE_UP_MS as u64)) {
+                eprintln!("email: gave up on telling that the camera sees nothing after two days");
+                s.notice = None;
+            }
+            let Some(n) = s.notice.clone() else { return Ok(false) };
+            (s.config.clone(), n)
+        };
+        let result = {
+            let _ended = Ended(&self.shared);
+            covered_message(&config, &notice).map_err(|e| Failure::Refused(e.to_string())).and_then(|m| (self.send)(&config, &m.into(), &|| {
+                let s = self.state.lock().unwrap();
+                self.shared.allow(NO_VISIT, |_| !s.unsynced && s.config.revision == config.revision && s.notice.as_ref() == Some(&notice))
+            }))
+        };
+        let mut s = self.state.lock().unwrap();
+        match result {
+            // the settings or the notice have changed
+            Ok(false) => return Ok(true),
+            Ok(true) => s.status = Status { last_sent: Some(now_ms()), error: None },
+            Err(Failure::Refused(e)) => {
+                eprintln!("email: dropped the report that the camera sees nothing: {e}");
+                s.status.error = Some(e);
+            }
+            Err(Failure::Later(e)) => { s.status.error = Some(e.clone()); return Err(e.into()) }
+        }
+        s.notice = None;
+        Ok(true)
+    }
+
     /// Handles one waiting email. False if there is nothing to do yet.
     fn send_next(&self, now: i64) -> Result<bool> {
-        let (config, outbox) = {
+        {
             let mut s = self.state.lock().unwrap();
             // a change that got lost in a power cut may have been a cancellation
             if let Err(e) = self.settle_config(&mut s) {
@@ -724,6 +795,11 @@ impl Mail {
                 s.status.error = Some(e.to_string());
                 return Err(e.into());
             }
+        }
+        // needs no files, so problems with those don't matter
+        if self.send_notice()? { return Ok(true) }
+        let (config, outbox) = {
+            let mut s = self.state.lock().unwrap();
             let outbox = self.cancel(&mut s).map_err(|e| Stuck(e.to_string()))?;
             (s.config.clone(), outbox)
         };
@@ -948,6 +1024,20 @@ fn alert(config: &Config, job: &Job, visits: &Path, late: bool, known: Known) ->
     Ok(Some((message, Source { folder: folder.id()?, file: source, clip: version })))
 }
 
+fn covered_message(config: &Config, n: &Notice) -> Result<Message> {
+    let zone = jiff::tz::TimeZone::get(&config.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+    let time = |ms| -> Result<_> { Ok(jiff::Timestamp::from_millisecond(ms)?.to_zoned_datetime(zone.clone())) };
+    let since = time(n.since)?;
+    let day = "%A, %B %-d at %-I:%M %p";
+    let causes = "Something may have covered it or be right in front of it, or the room was too dark.";
+    let text = match n.until {
+        None => format!("Your room camera has seen next to nothing since {}. {causes} It can't notice people until it sees the room again.", since.strftime(day)),
+        Some(t) => format!("Your room camera saw next to nothing from {} to {}. {causes} It couldn't notice people during that time, but now it sees the room again.", since.strftime(day), time(t)?.strftime(day)),
+    };
+    let subject = if n.until.is_none() { "The camera can't see the room" } else { "The camera couldn't see the room" };
+    compose(config, &format!("{subject}, {}", since.strftime("%-I:%M %p")), &text, None)
+}
+
 fn compose(config: &Config, subject: &str, text: &str, attachment: Option<SinglePart>) -> Result<Message> {
     let mut m = Message::builder().from(Mailbox::new(Some("Room camera".into()), config.from.parse()?)).subject(subject);
     for to in &config.to { m = m.to(Mailbox::new(None, to.parse()?)) }
@@ -1039,6 +1129,105 @@ mod tests {
         m.outbox().unwrap().jobs.iter().filter(|j| m.fate(&s, j) != Fate::Drop).map(|j| j.kind).collect()
     }
     const T: i64 = 1_797_941_956_209; // 2026-12-22 04:19 in Los Angeles
+
+    #[test]
+    fn a_camera_that_sees_nothing_is_reported() {
+        // 2026-12-23, 1:52 AM in Los Angeles
+        const SINCE: i64 = 1_798_019_520_000;
+        let (m, sent, _) = mail("covered-1", vec![Failure::Later("no network".into())]);
+        assert!(!m.covered(SINCE));
+        m.save(config()).unwrap();
+        assert!(m.covered(SINCE));
+        assert!(!m.covered(SINCE + 1), "too soon after the last one");
+        assert_eq!(m.view()["waiting"], 1);
+        // stays until it is sent
+        assert!(m.send_next(0).is_err());
+        assert_eq!((m.view()["waiting"].clone(), sent.lock().unwrap().len()), (1.into(), 0));
+        assert!(m.send_next(0).unwrap() && !m.send_next(0).unwrap());
+        let text = sent.lock().unwrap().join("").replace("=\r\n", "").replace("\r\n", " ");
+        assert!(text.contains("Subject: The camera can't see the room, 1:52 AM") && text.contains("since Wednesday, December 23 at 1:52 AM."), "{text}");
+        assert_eq!((&m.view()["waiting"], &m.view()["status"]["error"]), (&0.into(), &serde_json::Value::Null));
+        // too late to say this
+        m.uncovered(SINCE + 1);
+        assert!(!m.send_next(0).unwrap());
+    }
+
+    #[test]
+    fn a_late_report_says_that_the_camera_sees_again() {
+        let (m, sent, _) = mail("covered-2", vec![]);
+        m.save(Config { gap: 0, ..config() }).unwrap();
+        assert!(m.covered(1_798_019_520_000));
+        m.uncovered(1_798_019_520_000 + 3_600_000);
+        m.uncovered(1_798_019_520_000 + 9_600_000);
+        assert!(m.send_next(0).unwrap());
+        let text = sent.lock().unwrap().join("").replace("=\r\n", "").replace("\r\n", " ");
+        assert!(text.contains("The camera couldn't see the room") && text.contains("to Wednesday, December 23 at 2:52 AM") && text.contains("sees the room again"), "{text}");
+    }
+
+    #[test]
+    fn a_report_is_cancelled_like_other_emails() {
+        let (m, sent, _) = mail("covered-3", vec![]);
+        let c = || Config { gap: 0, ..config() };
+        m.save(c()).unwrap();
+        for new in [Config { covered: false, ..c() }, Config { enabled: false, ..c() }, Config { to: vec!["bob@example.com".into()], ..c() }] {
+            assert!(m.covered(1));
+            m.save(new).unwrap();
+            m.save(c()).unwrap();
+            assert!(!m.send_next(0).unwrap());
+        }
+        // other changes keep it, also a corrected password
+        assert!(m.covered(1));
+        m.save(Config { password: "new".into(), more: false, ..c() }).unwrap();
+        assert!(m.send_next(0).unwrap());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_report_that_is_out_of_date_is_written_again() {
+        let data = crate::test_dir().join("covered-5");
+        let _ = fs::remove_dir_all(&data);
+        let mail: Arc<std::sync::OnceLock<Arc<Mail>>> = Arc::default();
+        let (m, sent) = (mail.clone(), Sent::default());
+        let log = sent.clone();
+        // the room comes back while it connects
+        let m2 = Arc::new(Mail::with_sender(&data, Box::new(move |_, l, turn| {
+            m.get().unwrap().uncovered(3_600_000);
+            let yes = turn();
+            if yes { log.lock().unwrap().push(String::from_utf8(l.text.clone()).unwrap()) }
+            Ok(yes)
+        })).unwrap());
+        mail.set(m2.clone()).ok().unwrap();
+        m2.save(config()).unwrap();
+        assert!(m2.covered(1));
+        assert!(m2.send_next(0).unwrap() && sent.lock().unwrap().is_empty());
+        assert!(m2.send_next(0).unwrap() && !m2.send_next(0).unwrap());
+        let sent = sent.lock().unwrap();
+        assert!(sent.len() == 1 && sent[0].contains("The camera couldn't see the room"), "{sent:?}");
+    }
+
+    #[test]
+    fn a_report_that_is_being_sent_holds_up_its_cancellation() {
+        let data = crate::test_dir().join("covered-4");
+        let _ = fs::remove_dir_all(&data);
+        let (allowed, go_on) = (std::sync::mpsc::channel::<bool>(), std::sync::mpsc::channel::<()>());
+        let go_on_rx = Mutex::new(go_on.1);
+        let m = Arc::new(Mail::with_sender(&data, Box::new(move |_, _, turn| {
+            let yes = turn();
+            allowed.0.send(yes).unwrap();
+            go_on_rx.lock().unwrap().recv().unwrap();
+            Ok(yes)
+        })).unwrap());
+        m.save(config()).unwrap();
+        assert!(m.covered(1));
+        let sender = { let m = m.clone(); std::thread::spawn(move || m.send_next(0).unwrap()) };
+        assert!(allowed.1.recv().unwrap());
+        let editor = { let m = m.clone(); std::thread::spawn(move || m.save(Config { covered: false, ..config() }).unwrap()) };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!editor.is_finished());
+        go_on.0.send(()).unwrap();
+        editor.join().unwrap();
+        assert!(sender.join().unwrap() && !m.send_next(0).unwrap());
+    }
 
     #[test]
     fn keeps_the_password_to_itself() {

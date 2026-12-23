@@ -14,6 +14,7 @@ use crate::{
     mp4::{Mp4Writer, Sample, TIMESCALE, sample_from_annex_b},
     settings::{Edit, Rejected, Settings},
     setup::Setup,
+    sight::{self, Sight},
     sysinfo::temperature,
     usage::Refused,
     visits::{Change, Count, Crowd, Presence, Store, Visit},
@@ -59,6 +60,8 @@ const BITRATE: u32 = 2_000_000;
 const NEXT_CHUNK: u64 = BITRATE as u64 / 2;
 /// How often to find out whether storage works again after a failure.
 const RETRY: Duration = Duration::from_secs(30);
+/// How long the camera must have seen nothing before that is reported by email.
+const WARN_AFTER: Duration = Duration::from_secs(5 * 60);
 /// A snapshot must be this much better to replace the last one, to spare the flash storage.
 const BETTER: f32 = 0.03;
 
@@ -100,6 +103,8 @@ pub struct Status {
     /// When `occupied` last changed (ms since 1970); 0 until the first change.
     pub since: i64,
     pub people: Vec<Person>,
+    /// Since when the picture shows nothing, as if covered or without light (ms since 1970).
+    pub covered: Option<i64>,
     /// The running visit. It can go on without video.
     pub visit: Option<i64>,
     /// Video is being saved right now.
@@ -378,8 +383,10 @@ fn detect(app: &App, frames: &mpsc::Receiver<Arc<Frame>>, visits: &SyncSender<(A
     let mut room = Room::new(app, last_seen);
     for f in frames {
         yuyv_to_rgb_average(&f.data, WIDTH, HEIGHT, det.input(), w, h);
+        let detail = sight::detail(det.input(), w, h);
         let found = det.run(0.1)?;
-        let seen = room.see(&found, now_ms());
+        let mut seen = room.see(&found, now_ms());
+        room.look(&mut seen, detail, f.at);
         room.hand_over(visits, f, seen)?;
     }
     Ok(())
@@ -395,13 +402,14 @@ fn follow(app: &App, seen: &mpsc::Receiver<(Arc<Frame>, Seen)>, record: &SyncSen
 }
 
 /// What a picture shows, by the settings at that time.
-struct Seen { people: Vec<Person>, settings: Settings, /** For the guided setup. */ paused: bool, now: i64 }
+struct Seen { people: Vec<Person>, settings: Settings, /** For the guided setup. */ paused: bool, /** See `Status`. */ covered: Option<i64>, now: i64 }
 
 /// Tells the status who is there. Never waits for the disk.
 struct Room<'a> {
     app: &'a App,
     last_seen: &'a AtomicI64,
     presence: Presence,
+    sight: Sight,
     settings: Settings,
     /// When a picture was last taken on for the visits.
     taken: Instant,
@@ -409,7 +417,7 @@ struct Room<'a> {
 
 impl<'a> Room<'a> {
     fn new(app: &'a App, last_seen: &'a AtomicI64) -> Self {
-        Self { app, last_seen, presence: Presence::default(), settings: app.settings.read().unwrap().clone(), taken: Instant::now() }
+        Self { app, last_seen, presence: Presence::default(), sight: Sight::default(), settings: app.settings.read().unwrap().clone(), taken: Instant::now() }
     }
 
     fn see(&mut self, found: &[Detection], now: i64) -> Seen {
@@ -435,7 +443,14 @@ impl<'a> Room<'a> {
             s.occupied = self.presence.occupied;
             s.people.clone_from(&people);
         });
-        Seen { people, settings: settings.clone(), paused, now }
+        Seen { people, settings: settings.clone(), paused, covered: self.sight.covered, now }
+    }
+
+    /// Finds out whether the camera can see the room at all.
+    fn look(&mut self, seen: &mut Seen, detail: f32, at: Instant) {
+        self.sight.update(detail, seen.people.iter().any(|p| !p.ignored), at, seen.now);
+        seen.covered = self.sight.covered;
+        self.app.status.send_if_modified(|s| std::mem::replace(&mut s.covered, seen.covered) != seen.covered);
     }
 
     /// While the visits wait for the disk, pictures are left out.
@@ -482,6 +497,8 @@ struct Evidence {
     running: Option<Running>,
     /// The last picture that shows everyone, as single checks can miss someone.
     complete: Option<(Arc<Frame>, Vec<[f32; 4]>)>,
+    /// Since when the camera sees nothing, and when that was first noticed here.
+    covered: Option<(i64, Instant)>,
 }
 
 /// Turns what is seen into visits, and tells the status about them.
@@ -494,18 +511,20 @@ struct Watcher<'a> {
     slow_values: (Instant, f64, Option<u64>, Option<Pause>),
     last_save: Instant,
     last_problem: Option<Instant>,
+    /// It was reported that the camera sees nothing since then.
+    warned: Option<i64>,
 }
 
 impl<'a> Watcher<'a> {
     fn new(app: &'a App, record: &'a SyncSender<Record>) -> Result<Self> {
         Ok(Self {
             app, record, enc: JpegEncoder::new(85, Chroma::Half)?, evidence: Evidence::default(),
-            slow_values: (Instant::now() - Duration::from_secs(60), 0.0, None, None), last_save: Instant::now(), last_problem: None,
+            slow_values: (Instant::now() - Duration::from_secs(60), 0.0, None, None), last_save: Instant::now(), last_problem: None, warned: None,
         })
     }
 
     /// Takes one picture.
-    fn see(&mut self, f: &Arc<Frame>, Seen { people, settings, paused, now }: Seen) -> Result<()> {
+    fn see(&mut self, f: &Arc<Frame>, Seen { people, settings, paused, covered, now }: Seen) -> Result<()> {
         let app = self.app;
         let planned = settings.armed && settings.schedule.active(now);
 
@@ -522,6 +541,7 @@ impl<'a> Watcher<'a> {
             // tries again when the person is still there
             if self.evidence.running.is_none() { self.evidence = Evidence { period, ..Evidence::default() } }
         }
+        self.warn(covered, f.at, allowed(period), now);
 
         let visit = self.evidence.running.as_ref().map(|r| r.visit.id);
         // a new visit must not start with an old idea of the space
@@ -554,6 +574,19 @@ impl<'a> Watcher<'a> {
             changed
         });
         Ok(())
+    }
+
+    /// Reports once by email if the camera sees nothing for long, counting only
+    /// time when visits would be recorded.
+    fn warn(&mut self, covered: Option<i64>, at: Instant, allowed: bool, now: i64) {
+        // may be another time already, as pictures are left out while the disk is slow
+        if self.warned.is_some() && self.warned != covered { self.warned = None; self.app.mail.uncovered(now) }
+        let Some(since) = covered else { self.evidence.covered = None; return };
+        if !allowed || self.warned.is_some() { return }
+        let from = match self.evidence.covered { Some((s, from)) if s == since => from, _ => at };
+        self.evidence.covered = Some((since, from));
+        // asks again if emails are off or the last one was too recent
+        if at.saturating_duration_since(from) >= WARN_AFTER && self.app.mail.covered(since) { self.warned = Some(since) }
     }
 
     /// Starts, continues or ends a visit. Only for pictures that may be stored.
@@ -1453,6 +1486,63 @@ mod tests {
         drop(rx);
         let s = room.see(&[], 99_000);
         assert!(room.hand_over(&tx, picture, s).is_err());
+    }
+
+    #[test]
+    fn a_covered_camera_is_shown_and_reported_once() {
+        let app = app("covered-test");
+        let config = || crate::mail::Config { enabled: true, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), gap: 0, ..Default::default() };
+        app.mail.save(config()).unwrap();
+        let (tx, _rx) = mpsc::sync_channel(9999);
+        let seen = AtomicI64::new(0);
+        let mut eyes = Eyes::new(&app, &tx, &seen).unwrap();
+        let start = Instant::now();
+        let mut look = |second: u64, detail: f32, found: &[Detection]| {
+            let now = 1_000_000 + second as i64 * 1000;
+            let f = Arc::new(Frame { data: vec![128; WIDTH * HEIGHT * 2], at: start + Duration::from_secs(second), period: app.gate.check(now) });
+            let mut s = eyes.room.see(found, now);
+            eyes.room.look(&mut s, detail, f.at);
+            eyes.watcher.see(&f, s).unwrap();
+            (app.status.borrow().covered, app.mail.view()["waiting"].as_u64().unwrap())
+        };
+        assert_eq!(look(0, 0.5, &[]), (None, 0));
+        assert_eq!(look(1, 0.0, &[]), (None, 0));
+        assert_eq!(look(11, 0.0, &[]), (Some(1_001_000), 0));
+        assert_eq!(look(310, 0.0, &[]), (Some(1_001_000), 0));
+        assert_eq!(look(311, 0.0, &[]), (Some(1_001_000), 1));
+        // saving again without them cancels it for good, and once is enough
+        app.mail.save(crate::mail::Config { covered: false, ..config() }).unwrap();
+        app.mail.save(config()).unwrap();
+        assert_eq!(look(900, 0.0, &[]).1, 0);
+        // the room is back
+        look(901, 0.5, &[]);
+        assert_eq!(look(904, 0.5, &[]), (None, 0));
+        // while recording is off, it is shown but not reported, and that time doesn't count
+        let off = Settings { armed: false, ..Settings::default() };
+        app.gate.set_settings(&off, 0);
+        for s in [1000, 1010, 1400] { assert_eq!(look(s, 0.0, &[]).1, 0) }
+        app.gate.set_settings(&Settings::default(), 0);
+        assert_eq!([look(1401, 0.0, &[]), look(1700, 0.0, &[]), look(1701, 0.0, &[])], [(Some(2_000_000), 0), (Some(2_000_000), 0), (Some(2_000_000), 1)]);
+        // someone who is seen ends it at once
+        look(1702, 0.0, &person());
+        assert_eq!(app.mail.notice(), Some((2_000_000, None)));
+        assert_eq!(look(1705, 0.0, &person()).0, None);
+        assert_eq!(app.mail.notice(), Some((2_000_000, Some(2_705_000))));
+    }
+
+    #[test]
+    fn another_time_without_a_view_counts_by_itself() {
+        let app = app("covered-test-2");
+        app.mail.save(crate::mail::Config { enabled: true, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), gap: 0, ..Default::default() }).unwrap();
+        let (tx, _rx) = mpsc::sync_channel(9);
+        let mut w = Watcher::new(&app, &tx).unwrap();
+        let start = Instant::now();
+        let mut warn = |second: u64, since| { w.warn(Some(since), start + Duration::from_secs(second), true, second as i64); app.mail.notice() };
+        // the pictures in between, with a view of the room, were left out
+        assert_eq!([warn(0, 1), warn(200, 1), warn(300, 2), warn(599, 2)], [None; 4]);
+        assert_eq!(warn(600, 2), Some((2, None)));
+        assert_eq!(warn(700, 3), Some((2, Some(700))));
+        assert_eq!(warn(1000, 3), Some((3, None)));
     }
 
     #[test]

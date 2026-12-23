@@ -2,6 +2,8 @@ export type Person = { score: number; bbox: [number, number, number, number]; ig
 export type Pause = 'setup' | 'off' | 'schedule' | 'nobody' | 'clip_limit' | 'daily_limit' | 'storage' | 'overload'
 export type Status = {
   occupied: boolean; since: number; people: Person[]
+  /** Since when the picture shows nothing, as if the lens was covered or without light. */
+  covered: number | null
   /** The running visit, which can go on without video. */
   visit: number | null
   /** Video is being saved right now; if not, `pause` says why. */
@@ -21,7 +23,7 @@ export type Settings = {
 }
 
 export type EmailConfig = {
-  enabled: boolean; from: string; to: string[]; clip: boolean; more: boolean; gap: number; timezone: string; password?: string
+  enabled: boolean; from: string; to: string[]; clip: boolean; more: boolean; covered: boolean; gap: number; timezone: string; password?: string
 }
 export type Email = {
   /** Goes back with an edit, so that an old copy can't undo newer changes. */

@@ -107,6 +107,9 @@ function Camera() {
       </nav>
       <main>
         {!connected && <p role="alert" className="notice"><Icon name="offline" />Connection to the camera lost. Trying again…</p>}
+        {connected && status && status.covered !== null && page !== 'settings' && <p role="alert" className="notice"><Icon name="covered" />
+          The camera is covered, or the room is too dark. It can't notice people until it sees the room again.
+        </p>}
         {page === 'watch' ? <div className="watch"><Live status={status} connected={connected} /><Visits refresh={status?.visits} /></div>
           : page === 'setup' ? <SetupPage status={status} finish={() => visit('watch')} />
           : <SettingsPage section={section} open={s => visit(s ? `settings/${s}` : 'settings')} />}

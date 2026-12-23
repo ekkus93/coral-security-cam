@@ -13,6 +13,7 @@ pub mod shared;
 #[cfg(test)]
 mod small_disk;
 pub mod setup;
+pub mod sight;
 pub mod sysinfo;
 pub mod usage;
 pub mod visits;

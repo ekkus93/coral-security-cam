@@ -44,19 +44,22 @@ export function Live({ status, connected }: { status?: Status; connected: boolea
   const [now, setNow] = useState(Date.now())
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t) }, [])
   const counted = status?.people.filter(p => !p.ignored).length ?? 0
+  // whoever is there can't be seen
+  const blind = status?.covered ?? null
   const [icon, note]: [IconName | undefined, string] = !status ? [undefined, '']
     : status.recording ? [undefined, 'Recording']
     : status.pause === 'schedule' ? ['schedule', status.starts !== null ? `Starts ${soon(status.starts)}` : PAUSES.schedule[1]]
     : status.pause ? PAUSES[status.pause]
+    : blind !== null ? ['covered', 'Covered or too dark']
     : ['check', status.visit !== null ? 'Starting to record' : 'Ready to record']
   return (
     <section aria-label="Live view">
-      <div className={'window' + (status?.occupied ? ' occupied' : '')}>
+      <div className={'window' + (status?.occupied && blind === null ? ' occupied' : '')}>
         <div className="state">
-          <p className="room" role="status">{!status ? 'Connecting…' : status.occupied ? 'Occupied' : 'Empty'}</p>
+          <p className="room" role="status">{!status ? 'Connecting…' : blind !== null ? "Can't see the room" : status.occupied ? 'Occupied' : 'Empty'}</p>
           {status && <p className="since">
-            {status.occupied && counted > 0 && `${people(counted)} in view, `}
-            for {span(now - status.since)}
+            {blind === null && status.occupied && counted > 0 && `${people(counted)} in view, `}
+            for {span(now - (blind ?? status.since))}
           </p>}
           {status && <p className={'chip' + (status.recording ? ' recording' : '')}>{icon && <Icon name={icon} />}{note}</p>}
         </div>
