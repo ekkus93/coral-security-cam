@@ -5,21 +5,40 @@ A picture with people counts as found if a detection overlaps a real person
 import json, math, sys
 from collections import defaultdict
 
-truth = json.load(open(sys.argv[1]))
+if len(sys.argv) < 2: sys.exit(__doc__)
+try:
+    # integers become floats too, so that one of any length is only infinite
+    with open(sys.argv[1]) as f: truth = json.load(f, parse_int=float)
+except (OSError, ValueError, RecursionError) as e: sys.exit(f'{sys.argv[1]}: unusable: {e}')
+if not isinstance(truth, dict): sys.exit(f'{sys.argv[1]}: unusable: not an object with a list of boxes per photo')
+# boxes are [ymin, xmin, ymax, xmax] in parts of the picture, as from select_coco.py;
+# dividing by its size may round a box at the edge to a hair outside
+ROUNDING = 1e-9
 OWN_PERSON = [[0.04, 0.27, 0.99, 0.93]]
 def iou(a, b):
     h, w = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
     if h <= 0 or w <= 0: return 0
     area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
     return h * w / (area(a) + area(b) - h * w)
-def usable(boxes):
-    """Whether there is at least one person, and all of them have a real box."""
-    ok = lambda b: isinstance(b, list) and len(b) == 4 and all(type(x) in (int, float) and math.isfinite(x) for x in b) and b[0] < b[2] and b[1] < b[3]
-    return isinstance(boxes, list) and len(boxes) > 0 and all(map(ok, boxes))
+def wrong(box):
+    """Why this isn't the box of a person, or None."""
+    if not (isinstance(box, list) and len(box) == 4 and all(type(x) is float for x in box)): return 'a box is not four numbers'
+    # also refuses NaN and infinity
+    if not all(-ROUNDING <= x <= 1 + ROUNDING for x in box): return 'a box is not inside the picture'
+    # tiny sides can multiply to nothing, which iou() would divide by
+    if not (box[0] < box[2] and box[1] < box[3] and (box[2] - box[0]) * (box[3] - box[1]) > 0): return 'a box has no area'
+def unusable(boxes, someone):
+    """Why the annotation of a photo can't be used, or None."""
+    if not isinstance(boxes, list): return 'not a list of boxes'
+    if someone and not boxes: return 'no box'
+    return next(filter(None, map(wrong, boxes)), None)
 scores, ms, seen = defaultdict(lambda: defaultdict(list)), {}, set()
-photos, bad = set(), defaultdict(list)
+photos, bad, unknown = set(), defaultdict(list), defaultdict(list)
 for path in sys.argv[2:]:
-    for line in open(path):
+    try:
+        with open(path) as f: lines = f.readlines()
+    except (OSError, ValueError) as e: sys.exit(f'{path}: unusable: {e}')
+    for line in lines:
         p = line.rstrip('\n').split('\t')
         if p[0] == '#':
             try:
@@ -33,23 +52,26 @@ for path in sys.argv[2:]:
         seen.add((model, method))
         if (model, method, photo) in photos: bad[model, method].append(f'{photo} is there twice')
         photos.add((model, method, photo))
+        someone = group in ('coco-far', 'coco-middle', 'coco-near')
+        people = OWN_PERSON if group == 'own-people' else truth.get(photo, [])
+        # all of them are reported, whatever else is wrong with the line
+        if why := unusable(people, someone):
+            unknown[model, method].append(f"{'no known people in' if someone else 'unusable annotation of'} {photo} ({why})")
         try:
             dets = [list(map(float, d.split())) for d in dets.split(';') if d]
+            # models place boxes partly outside the picture, so only the score has bounds
             if not all(len(d) == 5 and all(map(math.isfinite, d)) and 0 <= d[0] <= 1 for d in dets): raise ValueError
         except ValueError:
             bad[model, method].append(f'unusable detection in {photo}')
             continue
-        if group in ('coco-far', 'coco-middle', 'coco-near') and not usable(truth.get(photo)):
-            bad[model, method].append(f'no known people in {photo}')
-            continue
-        people = OWN_PERSON if group == 'own-people' else truth.get(photo, [])
+        if why: continue
         if people: dets = [d for d in dets if any(iou(d[1:], t) >= 0.4 for t in people)]
         scores[model, method][group].append(max((d[0] for d in dets), default=0))
 GROUPS = {'coco-far': 25, 'coco-middle': 25, 'coco-near': 25, 'coco-empty': 40, 'own-people': 10, 'own-empty': 20}
 def problems(model, method, groups):
     """What is missing for a fair comparison."""
     found = [] if model in ms else ['no line with its time']
-    return found + bad[model, method][:3] + [f'{len(groups.get(g, []))} of {n} photos "{g}"' for g, n in GROUPS.items() if len(groups.get(g, [])) != n]
+    return found + bad[model, method][:3] + unknown[model, method] + [f'{len(groups.get(g, []))} of {n} photos "{g}"' for g, n in GROUPS.items() if len(groups.get(g, [])) != n]
 for model, method in sorted(seen):
     if p := problems(model, method, scores[model, method]):
         print(f"left out {model} ({method}): {', '.join(p)}", file=sys.stderr)
