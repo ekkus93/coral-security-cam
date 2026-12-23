@@ -378,7 +378,7 @@ mod tests {
     fn server_app(name: &str) -> Arc<App> {
         let data = crate::test_dir().join(name);
         let _ = std::fs::remove_dir_all(&data);
-        let store = Store::open(&data.join("visits")).unwrap();
+        let store = Store::open(&data.join("visits"), u64::MAX).unwrap();
         store.add(Visit { id: 5, end: Some(9), people: 1, clip_seconds: Some(1.0), saving: false, key: 0 }).unwrap();
         std::fs::write(store.path(5).join("clip.mp4"), b"0123456789").unwrap();
         add_user(&data, "ann", "correct horse");
@@ -438,6 +438,8 @@ mod tests {
         let config = r#"{"enabled":true,"from":"a@gmail.com","to":["b@example.com"],"password":"topsecret"}"#;
         assert_eq!(send(&r, "PUT", "/api/email", c, HERE, config).await.status(), 409);
         let email = &format!(r#"{{"revision":0,"config":{config}}}"#);
+        let saved = async || String::from_utf8(axum::body::to_bytes(send(&r, "GET", "/api/email", c, None, "").await.into_body(), 5000).await.unwrap().to_vec()).unwrap().contains(r#""saved":true"#);
+        assert!(!saved().await);
         let saved = send(&r, "PUT", "/api/email", c, HERE, email).await;
         assert_eq!(saved.status(), 200);
         let shown = axum::body::to_bytes(saved.into_body(), 10_000).await.unwrap();
