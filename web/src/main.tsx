@@ -1,6 +1,6 @@
 import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ApiError, api, message, onLoggedOut, sameSession, type Status } from './api'
+import { ApiError, api, message, onLoggedOut, sameSession, started, type Status } from './api'
 import { Live } from './Live'
 import { SetupPage } from './Setup'
 import { SettingsPage } from './Settings'
@@ -59,14 +59,27 @@ function Camera() {
   const [status, setStatus] = useState<Status>()
   const [connected, setConnected] = useState(true)
   useEffect(() => {
-    const source = new EventSource('/api/events')
-    source.onmessage = e => { setStatus(JSON.parse(e.data)); setConnected(true) }
-    source.onerror = () => {
-      setConnected(false)
-      // finds out whether the session has ended
-      api('GET', 'session').catch(() => {})
+    let source: EventSource
+    let again: ReturnType<typeof setTimeout> | undefined
+    const open = () => {
+      // a message shows that the camera let the stream in
+      let letIn = started()
+      source = new EventSource('/api/events')
+      source.onmessage = e => { letIn(); setStatus(JSON.parse(e.data)); setConnected(true) }
+      source.onerror = () => {
+        setConnected(false)
+        // finds out whether the session has ended
+        api('GET', 'session').catch(() => {})
+        // the browser connects again later, so after that question
+        letIn = started()
+        // but not after a refusal, which may have been for a cookie that another tab has replaced
+        if (source.readyState !== EventSource.CLOSED) return
+        source.close()
+        again = setTimeout(open, 3000)
+      }
     }
-    return () => source.close()
+    open()
+    return () => { clearTimeout(again); source.close() }
   }, [])
   const go = (to: string, icon: IconName, label: string) => (
     <button className="destination" aria-current={page === to ? 'page' : undefined} onClick={() => visit(to)}>
@@ -108,7 +121,12 @@ function App() {
     // an answer that arrives after a login or a logout is out of date
     const current = sameSession()
     api('GET', 'session').then(() => { if (current()) setState('in') }, e => {
-      if (current()) setState(e instanceof ApiError && e.status === 401 ? 'out' : 'offline')
+      if (!current()) return
+      const refused = e instanceof ApiError && e.status === 401
+      // a later request has been let in
+      if (refused && e.obsolete) setState('in')
+      // a failure can't undo what another check has found meanwhile
+      else setState(was => (refused ? 'out' : was === 'in' ? was : 'offline'))
     })
   }
   useEffect(() => { onLoggedOut(() => setState('out')); check() }, [])

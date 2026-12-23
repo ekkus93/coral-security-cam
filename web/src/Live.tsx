@@ -45,9 +45,9 @@ export function Live({ status, connected }: { status?: Status; connected: boolea
   const counted = status?.people.filter(p => !p.ignored).length ?? 0
   const [icon, note]: [IconName | undefined, string] = !status ? [undefined, '']
     : status.recording ? [undefined, 'Recording']
-    : status.pause === 'schedule' ? ['schedule', status.starts ? `Starts ${soon(status.starts)}` : PAUSES.schedule[1]]
+    : status.pause === 'schedule' ? ['schedule', status.starts !== null ? `Starts ${soon(status.starts)}` : PAUSES.schedule[1]]
     : status.pause ? PAUSES[status.pause]
-    : ['check', status.visit ? 'Starting to record' : 'Ready to record']
+    : ['check', status.visit !== null ? 'Starting to record' : 'Ready to record']
   return (
     <section aria-label="Live view">
       <div className={'window' + (status?.occupied ? ' occupied' : '')}>

@@ -55,6 +55,37 @@ test("settings never saved suggest the browser's time zone", async () => {
   expect(sent().config.timezone).toBe('UTC')
 })
 
+const fields = () => [...document.querySelectorAll('input, select')]
+
+test.each([
+  ['succeeds', () => requests[1]!.reply({ ...email, revision: 5 })],
+  ['is refused', () => requests[1]!.reply({ error: 'Changed somewhere else' }, 409)],
+  ['fails', () => requests[1]!.fail()],
+])('nothing can be edited while a save is out, until it %s', async (_, answer) => {
+  await open()
+  await change(gap(), '7')
+  await save()
+  expect(fields().every(f => f.matches(':disabled'))).toBe(true)
+  await then(answer)
+  expect(fields().some(f => f.matches(':disabled'))).toBe(false)
+})
+
+test('a field that had the focus gets it back after the save', async () => {
+  await open()
+  gap().focus()
+  await then(() => fireEvent.submit(document.querySelector('form')!))
+  // a browser takes the focus from a disabled field, which jsdom leaves to us
+  gap().blur()
+  document.body.focus()
+  await then(() => requests[1]!.reply(email))
+  expect(document.activeElement).toBe(gap())
+})
+
+test('an alert sent at time zero is reported', async () => {
+  await open({ ...email, status: { last_sent: 0, error: null } })
+  expect(document.body.textContent).toContain('Last alert sent')
+})
+
 test("a refusal shows the camera's message and keeps what was typed", async () => {
   const describe = vi.fn()
   await open(email, describe)

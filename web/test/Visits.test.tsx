@@ -222,6 +222,20 @@ describe('a request from before a new login that is refused late', () => {
     expect(paths().slice(3)).toEqual(['/api/session'])
   })
 
+  test('a refusal that follows an unanswered question gets a question of its own', async () => {
+    const view = render(<Visits refresh={1} />)
+    await refuse(requests[0]!)
+    const older = requests.at(-1)!
+    view.rerender(<Visits refresh={2} />)
+    await refuse(requests.at(-1)!)
+    expect(paths().filter(p => p === '/api/session')).toHaveLength(2)
+    const newer = requests.at(-1)!
+    // says nothing about the refusal that came after it was asked
+    await then(() => older.reply({ user: 'someone' }))
+    await refuse(newer)
+    expect(loggedOut).toHaveBeenCalledTimes(1)
+  })
+
   test('a wrong password is not the end of a session', async () => {
     await then(() => {
       api('POST', 'login', {}).catch(() => {})
@@ -327,5 +341,38 @@ describe('a refusal while another tab may have logged in again', () => {
     expect(loggedOut).not.toHaveBeenCalled()
     await refuse(requests[4]!)
     expect(loggedOut).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('a visit that ended at time zero', () => {
+  const zero: Visit = { id: 0, start: 0, end: 0, people: 1, clip_seconds: 30, saving: false, key: 0 }
+  async function open(v: Visit) {
+    render(<Visits />)
+    await then(() => requests[0]!.reply([v]))
+    const [row] = screen.getAllByRole('listitem')
+    const text = row!.textContent
+    await then(() => fireEvent.click(row!.querySelector('button')!))
+    return { row: text, dialog: screen.getByRole('dialog').querySelector('p')!.textContent }
+  }
+  const deletable = () => screen.queryByRole('button', { name: 'Delete' }) !== null
+  // nothing but the buttons, so no stray number
+  const actions = () => screen.getByRole('dialog').querySelector('.actions')!.textContent
+
+  test.each([
+    ['with a clip', {}, '1 person, 0 s', '1 person, 0 s. Clip: 30 s', true, 'Download clipDelete'],
+    ['with an empty clip', { clip_seconds: 0 }, '1 person, 0 s', '1 person, 0 s. Clip: 0 s', true, 'Download clipDelete'],
+    ['with a picture only', { clip_seconds: null }, '1 person, 0 s', '1 person, 0 s. No clip.', true, 'Delete'],
+    ['still being saved', { clip_seconds: null, saving: true }, '1 person, 0 s, saving the clip…', '1 person, 0 s. The clip is still being saved.', false, ''],
+    ['still going on', { end: null, clip_seconds: null, saving: true }, '1 person, still here', '1 person, still here. If there is a clip, it appears after the visit.', false, ''],
+  ])('%s', async (_, change, row, dialog, canDelete, buttons) => {
+    const shownAs = await open({ ...zero, ...change })
+    expect(shownAs).toEqual({ row: clock(0) + row, dialog })
+    expect(deletable()).toBe(canDelete)
+    expect(actions()).toBe(buttons)
+  })
+
+  test('shows the end of a visit that began before', async () => {
+    const { row } = await open({ ...zero, start: -120_000 })
+    expect(row).toBe(`${clock(-120_000)}–${clock(0)}1 person, 2 min`)
   })
 })

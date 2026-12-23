@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, api, message, people, same, saveSettings, type Settings, type SetupState, type Status, type Zone } from './api'
-import { Conflict, Row, Sureness, Switch } from './controls'
+import { Conflict, Row, Sureness, Switch, useKeptFocus } from './controls'
 import { Boxes, LivePicture } from './Live'
 import { Zones } from './Settings'
 
@@ -65,10 +65,11 @@ function Review({ state, act }: { state: Extract<SetupState, { phase: 'done' }>;
   const [conflict, setConflict] = useState<Settings>()
   const load = () => api<Settings>('GET', 'settings', undefined, TIMEOUT).then(v => { setSeen(v); setError('') }, e => setError(message(e)))
   useEffect(() => { load() }, [])
+  const keepFocus = useKeptFocus(busy)
   const percent = (v: number) => `${Math.round(v * 100)}%`
   const unmarked = seen?.ignore.filter(a => !zones.some(z => same(a, z))) ?? []
   const save = async (base: Settings) => {
-    setBusy(true); setError(''); setConflict(undefined)
+    keepFocus(); setBusy(true); setError(''); setConflict(undefined)
     try {
       setSeen(await saveSettings(base, { threshold, ignore: zones }))
       // if the answer to an earlier try got lost, the walk has started already
@@ -91,13 +92,17 @@ function Review({ state, act }: { state: Extract<SetupState, { phase: 'done' }>;
           : `Things in ${suggestion.spots} ${suggestion.spots === 1 ? 'place' : 'places'} looked like a person, by up to ${percent(suggestion.highest)}. `}
         {zones.length ? 'The marked areas will be ignored. Remove any where people really stand or sit.' : 'No areas need to be ignored.'}
       </p>
-      <Zones zones={zones} change={setZones} />
-      <p className="quiet">Drag on the picture to add an area.</p>
-      {unmarked.length > 0 && <div className="actions">
-        <p className="quiet">Saving stops ignoring {unmarked.length === 1 ? 'an area that is' : `${unmarked.length} areas that are`} ignored now.</p>
-        <button type="button" onClick={() => setZones([...zones, ...unmarked])}>Keep {unmarked.length === 1 ? 'it' : 'them'}</button>
-      </div>}
-      <div className="group"><Sureness value={threshold} change={setThreshold} /></div>
+      {/* the walk test follows the save, so a later edit would be lost */}
+      <fieldset className="lock" disabled={busy}>
+        {/* drawing is not a form control, so the fieldset doesn't stop it */}
+        <Zones zones={zones} change={z => { if (!busy) setZones(z) }} />
+        <p className="quiet">Drag on the picture to add an area.</p>
+        {unmarked.length > 0 && <div className="actions">
+          <p className="quiet">Saving stops ignoring {unmarked.length === 1 ? 'an area that is' : `${unmarked.length} areas that are`} ignored now.</p>
+          <button type="button" onClick={() => setZones([...zones, ...unmarked])}>Keep {unmarked.length === 1 ? 'it' : 'them'}</button>
+        </div>}
+        <div className="group"><Sureness value={threshold} change={setThreshold} /></div>
+      </fieldset>
       {conflict && <Conflict names="how sure to be that it's a person or the ignored areas"
         mine={() => save(conflict)}
         theirs={() => { setThreshold(conflict.threshold); setZones(conflict.ignore); setSeen(conflict); setConflict(undefined) }} />}

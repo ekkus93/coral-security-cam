@@ -16,13 +16,13 @@ function Player({ visit, close, deleted }: { visit: Visit; close: () => void; de
         <h2 id="visit-title">{day(visit.start)}, {clock(visit.start)}</h2>
         <button className="round" aria-label="Close" onClick={() => dialog.current?.close()}><Icon name="close" /></button>
       </div>
-      {visit.clip_seconds
+      {visit.clip_seconds !== null
         ? <video src={`${base}/clip.mp4`} poster={`${base}/snapshot.jpg`} controls autoPlay muted playsInline
             onError={() => setError("This browser can't play the clip. Try downloading it.")} />
         : <img src={`${base}/snapshot.jpg`} alt="Snapshot of the visit" />}
       <p>
-        {people(visit.people)}, {visit.end ? span(visit.end - visit.start) : 'still here'}
-        {visit.clip_seconds ? `. Clip: ${span(visit.clip_seconds * 1000)}` : !visit.end ? '. If there is a clip, it appears after the visit.' : visit.saving ? '. The clip is still being saved.' : '. No clip.'}
+        {people(visit.people)}, {visit.end !== null ? span(visit.end - visit.start) : 'still here'}
+        {visit.clip_seconds !== null ? `. Clip: ${span(visit.clip_seconds * 1000)}` : visit.end === null ? '. If there is a clip, it appears after the visit.' : visit.saving ? '. The clip is still being saved.' : '. No clip.'}
       </p>
       <p role="alert" className="error">{error}</p>
       {asking ? (
@@ -35,8 +35,8 @@ function Player({ visit, close, deleted }: { visit: Visit; close: () => void; de
         </div>
       ) : (
         <div className="actions">
-          {visit.clip_seconds && <a className="button tonal" href={`${base}/clip.mp4`} download={`visit-${name}.mp4`}><Icon name="download" />Download clip</a>}
-          {visit.end && !visit.saving && <button onClick={() => setAsking(true)}><Icon name="delete" />Delete</button>}
+          {visit.clip_seconds !== null && <a className="button tonal" href={`${base}/clip.mp4`} download={`visit-${name}.mp4`}><Icon name="download" />Download clip</a>}
+          {visit.end !== null && !visit.saving && <button onClick={() => setAsking(true)}><Icon name="delete" />Delete</button>}
         </div>
       )}
     </dialog>
@@ -85,8 +85,8 @@ export function Visits({ refresh }: { refresh?: number }) {
                 <button onClick={() => setOpen(v.id)}>
                   <img src={`/api/visits/${v.id}/snapshot.jpg`} alt="" loading="lazy" />
                   <span>
-                    <strong>{clock(v.start)}{v.end && clock(v.end) !== clock(v.start) ? `–${clock(v.end)}` : ''}</strong>
-                    <span>{people(v.people)}, {!v.end ? 'still here' : span(v.end - v.start) + (v.saving ? ', saving the clip…' : '')}</span>
+                    <strong>{clock(v.start)}{v.end !== null && clock(v.end) !== clock(v.start) ? `–${clock(v.end)}` : ''}</strong>
+                    <span>{people(v.people)}, {v.end === null ? 'still here' : span(v.end - v.start) + (v.saving ? ', saving the clip…' : '')}</span>
                   </span>
                 </button>
               </li>

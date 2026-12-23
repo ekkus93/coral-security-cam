@@ -57,22 +57,39 @@ export function sameSession() {
 
 const unreachable = "Can't reach the camera"
 
+// The session counter can't see a login in another tab, so requests are numbered in the order they start.
+let sent = 0
+/** The latest started request that the camera is known to have let in. */
+let accepted = 0
+/**
+ * For a request made without `api`, like the event stream: call this when it
+ * starts, and what it returns when the camera has answered it.
+ */
+export function started() {
+  const n = ++sent
+  return () => { accepted = Math.max(accepted, n) }
+}
+
 /** The question whether the login still holds, while it is out. */
-let asking: { current: () => boolean; answer: Promise<unknown> } | undefined
-/** Fails if the camera says no, or nothing. Refusals of one session share one question. */
-function confirmLogin() {
-  if (asking?.current()) return asking.answer
-  const mine = {
-    current: sameSession(),
-    answer: api('GET', 'session', undefined, 15_000).finally(() => { if (asking === mine) asking = undefined }),
-  }
-  asking = mine
-  return mine.answer
+let asking: { n: number; current: () => boolean; answer: Promise<unknown> } | undefined
+/**
+ * Fails if the camera says no, or nothing. Refusals of one session share one
+ * question, but only one asked after the refused request: an older answer says
+ * nothing about it.
+ */
+function confirmLogin(refused: number) {
+  if (asking?.current() && asking.n > refused) return asking.answer
+  const current = sameSession()
+  const answer: Promise<unknown> = api('GET', 'session', undefined, 15_000).finally(() => { if (asking?.answer === answer) asking = undefined })
+  // `api` has just numbered the question
+  asking = { n: sent, current, answer }
+  return answer
 }
 
 /** `timeout` in ms gives up on an answer that doesn't come. */
 export async function api<T = void>(method: string, path: string, body?: unknown, timeout?: number): Promise<T> {
   const current = sameSession()
+  const n = ++sent
   let res: Response
   try {
     res = await fetch('/api/' + path, {
@@ -86,13 +103,16 @@ export async function api<T = void>(method: string, path: string, body?: unknown
   }
   // the camera keeps the login when the password changes, so only these two count
   if (res.ok && (path === 'login' || path === 'logout')) session++
+  if (res.ok && path !== 'login') accepted = Math.max(accepted, n)
   if (!res.ok) {
     if (res.status === 401 && path !== 'login') {
-      if (path === 'session' && current()) { session++; loggedOut() }
+      // A late refusal of an earlier session says nothing about this one. One that a later request
+      // has got past, as after a login in another tab, says nothing either.
+      if (path === 'session' && current() && n > accepted) { session++; loggedOut() }
       else {
         // another tab may have logged in again, which replaces the cookie of all tabs: ask first.
-        // A late refusal of an earlier session says nothing about this one.
-        if (current()) await confirmLogin()
+        // The answer to that question is newer than anything seen so far.
+        if (path !== 'session' && current()) await confirmLogin(n)
         throw new ApiError(401, "That didn't go through. Please try again.", true)
       }
     }

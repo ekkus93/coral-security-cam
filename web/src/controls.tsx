@@ -1,4 +1,17 @@
-import type { CSSProperties, ReactNode } from 'react'
+import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react'
+
+/**
+ * A disabled control loses the focus. Call what this returns before setting
+ * `busy`, to get the focus back afterwards.
+ */
+export function useKeptFocus(busy: boolean) {
+  const focused = useRef<HTMLElement>(null)
+  useEffect(() => {
+    // not if it has been moved somewhere else meanwhile
+    if (!busy && document.activeElement === document.body) focused.current?.focus({ preventScroll: true })
+  }, [busy])
+  return () => { focused.current = document.activeElement as HTMLElement | null }
+}
 
 /** One line of a settings group: text on the left, a control on the right. */
 export const Row = ({ label, help, children }: { label: string; help?: string; children: ReactNode }) => (

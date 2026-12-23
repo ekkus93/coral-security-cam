@@ -13,7 +13,9 @@ vi.mock('react-dom/client', async original => {
 
 /** Stands in for the event stream, which jsdom lacks. */
 class Events {
+  static CLOSED = 2
   static open: Events[] = []
+  readyState = 0
   onmessage: ((e: { data: string }) => void) | null = null
   onerror: (() => void) | null = null
   constructor() { Events.open.push(this) }
@@ -245,4 +247,93 @@ test('a deletion refused though the session holds can be tried again', async () 
   await refuse(last('visits/17'))
   await succeed(last('session'), { user: 'someone' })
   expect(screen.getByRole('dialog').querySelector('.error')!.textContent).toBe("That didn't go through. Please try again.")
+})
+
+/** What the camera sends when the list of visits has changed. */
+const news = () => then(() => events().onmessage!({ data: JSON.stringify({ occupied: false, people: [], visits: 2, since: 0, temperature: 40, free_mb: 1 }) }))
+
+describe('a session check refused after another tab logged in again', () => {
+  /** The stream drops, and the question about it is still out. */
+  async function drop() {
+    await start()
+    await then(() => events().onerror!())
+    return last('session')
+  }
+
+  test('leaves the screen, the new list and the stream alone', async () => {
+    const a = await drop()
+    await news()
+    await succeed(last('visits'), [visit])
+    const stream = events()
+    await refuse(a)
+    expect(page()).toBe('in')
+    expect(rows()).toBe(1)
+    expect(Events.open).toEqual([stream])
+  })
+
+  test('is out of date once any later request has succeeded', async () => {
+    const a = await drop()
+    location.hash = '#settings/recording'
+    await then(() => dispatchEvent(new Event('hashchange')))
+    await succeed(last('settings'), settings)
+    await refuse(a)
+    expect(page()).toBe('in')
+  })
+
+  test('is out of date once the stream has connected again', async () => {
+    const a = await drop()
+    await news()
+    await refuse(a)
+    expect(page()).toBe('in')
+  })
+
+  test('still signs out if only an earlier request has succeeded', async () => {
+    const a = await drop()
+    await succeed(to('visits')[0]!, [visit])
+    await refuse(a)
+    expect(page()).toBe('out')
+  })
+})
+
+describe('a session check that was started before one that succeeded', () => {
+  async function newer() {
+    await then(() => last('session').fail())
+    await click('Try again')
+    await click('Try again')
+    const [a, b] = to('session').slice(-2) as [Request, Request]
+    await succeed(b, { user: 'someone' })
+    return a
+  }
+
+  test('does not sign out when refused late', async () => {
+    await refuse(await newer())
+    expect(page()).toBe('in')
+  })
+
+  test('does not show the camera as unreachable when it fails late', async () => {
+    const a = await newer()
+    await then(() => a.fail())
+    expect(page()).toBe('in')
+  })
+})
+
+test('a stream that the browser gave up on is opened again, until leaving', async () => {
+  await start()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const first = events()
+    first.readyState = Events.CLOSED
+    await then(() => first.onerror!())
+    await succeed(last('session'), { user: 'someone' })
+    await act(() => vi.advanceTimersByTimeAsync(3000))
+    expect(Events.open).toHaveLength(1)
+    expect(events()).not.toBe(first)
+    // the next one is refused for good
+    events().readyState = Events.CLOSED
+    await expire()
+    await act(() => vi.advanceTimersByTimeAsync(10_000))
+    expect(Events.open).toEqual([])
+  } finally {
+    vi.useRealTimers()
+  }
 })
