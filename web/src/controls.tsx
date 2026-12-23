@@ -11,6 +11,17 @@ export const Row = ({ label, help, children }: { label: string; help?: string; c
 export const Switch = ({ checked, change }: { checked: boolean; change: (on: boolean) => void }) =>
   <input type="checkbox" role="switch" className="switch" checked={checked} onChange={e => change(e.target.checked)} />
 
+// UTC is the camera's default, but browsers leave it out of their list
+const ZONES = ['UTC', ...Intl.supportedValuesOf('timeZone').filter(z => z !== 'UTC')]
+
+export const ZoneRow = ({ help, zone, change }: { help: string; zone: string; change: (zone: string) => void }) => (
+  <Row label="Time zone" help={help}>
+    <select value={zone} onChange={e => change(e.target.value)}>
+      {(ZONES.includes(zone) ? ZONES : [zone, ...ZONES]).map(z => <option key={z}>{z}</option>)}
+    </select>
+  </Row>
+)
+
 /** Shown when settings were changed elsewhere while being edited here. */
 export const Conflict = ({ names, mine, theirs }: { names: string; mine: () => void; theirs: () => void }) => (
   <div className="warning" role="alert">

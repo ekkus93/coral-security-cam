@@ -330,8 +330,18 @@ async fn change_setup(State(web): Shared, Json(action): Json<SetupAction>) -> Ap
     Ok(Json(new))
 }
 
-async fn save_email(State(web): Shared, Json(new): Json<Config>) -> Api<Json<serde_json::Value>> {
-    web.app.mail.save(new).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+#[derive(Deserialize)]
+struct EmailEdit { revision: u64, config: Config }
+
+async fn save_email(State(web): Shared, Json(body): Json<serde_json::Value>) -> Api<Json<serde_json::Value>> {
+    // older pages can't tell which settings they started from
+    if body.get("revision").is_none() {
+        return Err(ApiError(StatusCode::CONFLICT, "This page is out of date. Reload it, then save again.".into()));
+    }
+    let edit: EmailEdit = serde_json::from_value(body).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if !web.app.mail.edit(edit.revision, edit.config).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))? {
+        return Err(ApiError(StatusCode::CONFLICT, "Not saved: the email settings were changed elsewhere, such as in another tab. Reload the page to see them, then make your change again.".into()));
+    }
     Ok(Json(web.app.mail.view()))
 }
 
@@ -425,12 +435,15 @@ mod tests {
             let state = axum::body::to_bytes(state.into_body(), 10_000).await.unwrap();
             assert!(String::from_utf8_lossy(&state).contains(&format!(r#""phase":"{phase}""#)));
         }
-        let email = r#"{"enabled":true,"from":"a@gmail.com","to":["b@example.com"],"password":"topsecret"}"#;
+        let config = r#"{"enabled":true,"from":"a@gmail.com","to":["b@example.com"],"password":"topsecret"}"#;
+        assert_eq!(send(&r, "PUT", "/api/email", c, HERE, config).await.status(), 409);
+        let email = &format!(r#"{{"revision":0,"config":{config}}}"#);
         let saved = send(&r, "PUT", "/api/email", c, HERE, email).await;
         assert_eq!(saved.status(), 200);
         let shown = axum::body::to_bytes(saved.into_body(), 10_000).await.unwrap();
         assert!(!String::from_utf8_lossy(&shown).contains("topsecret"));
-        assert_eq!(send(&r, "PUT", "/api/email", c, HERE, r#"{"to":["nobody"]}"#).await.status(), 400);
+        assert_eq!(send(&r, "PUT", "/api/email", c, HERE, r#"{"revision":1,"config":{"to":["nobody"]}}"#).await.status(), 400);
+        assert_eq!(send(&r, "PUT", "/api/email", c, HERE, email).await.status(), 409);
         assert_eq!(send(&r, "DELETE", "/api/visits/5", c, HERE, "").await.status(), 204);
         assert_eq!(send(&r, "POST", "/api/logout", c, HERE, "").await.status(), 204);
         assert_eq!(send(&r, "GET", "/api/visits", c, None, "").await.status(), 401);

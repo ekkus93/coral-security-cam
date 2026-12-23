@@ -23,6 +23,8 @@ export type EmailConfig = {
   enabled: boolean; from: string; to: string[]; clip: boolean; more: boolean; gap: number; timezone: string; password?: string
 }
 export type Email = {
+  /** Goes back with an edit, so that an old copy can't undo newer changes. */
+  revision: number
   config: EmailConfig; has_password: boolean; waiting: number
   status: { last_sent: number | null; error: string | null }
 }

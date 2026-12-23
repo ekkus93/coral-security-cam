@@ -1,9 +1,7 @@
 import type { Hours, Schedule } from './api'
-import { Row, Switch } from './controls'
+import { Row, Switch, ZoneRow } from './controls'
 
 const NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
-// UTC is the camera's default, but browsers leave it out of their list
-const ZONES = ['UTC', ...Intl.supportedValuesOf('timeZone').filter(z => z !== 'UTC')]
 const text = (m: number) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
 
 /** `suggest` is a time zone to offer, never one to apply by itself. */
@@ -24,11 +22,8 @@ export function ScheduleSettings({ schedule, suggest, change }: { schedule: Sche
         <Switch checked={schedule.enabled} change={enabled => change({ ...schedule, enabled })} />
       </Row>
       {schedule.enabled && <>
-        <Row label="Time zone" help="The recording hours are in this zone, wherever you are.">
-          <select value={schedule.timezone} onChange={e => change({ ...schedule, timezone: e.target.value })}>
-            {(ZONES.includes(schedule.timezone) ? ZONES : [schedule.timezone, ...ZONES]).map(z => <option key={z}>{z}</option>)}
-          </select>
-        </Row>
+        <ZoneRow help="The recording hours are in this zone, wherever you are."
+          zone={schedule.timezone} change={timezone => change({ ...schedule, timezone })} />
         {suggest && (
           <div className="row">
             <small>This device is in {suggest}.</small>

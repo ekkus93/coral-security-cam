@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Row, Switch } from './controls'
+import { Row, Switch, ZoneRow } from './controls'
 import { api, clock, day, message, timezone, type Email, type EmailConfig } from './api'
 
 export function EmailSettings({ describe }: { describe: (text: string) => void }) {
@@ -11,7 +11,8 @@ export function EmailSettings({ describe }: { describe: (text: string) => void }
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<{ text: string; bad?: boolean }>()
   const show = (e: Email) => {
-    setEmail(e); setC(e.config); setTo(e.config.to.join(', ')); setPassword(''); setChanged(false)
+    // the first time, start with the zone of this device
+    setEmail(e); setC(e.has_password ? e.config : { ...e.config, timezone }); setTo(e.config.to.join(', ')); setPassword(''); setChanged(false)
   }
   useEffect(() => { api<Email>('GET', 'email').then(show, e => setNote({ text: message(e), bad: true })) }, [])
   const about = changed ? 'Not saved yet' : email ? (email.status.error ? 'Last alert failed' : email.config.enabled ? 'On' : 'Off') : ''
@@ -30,7 +31,7 @@ export function EmailSettings({ describe }: { describe: (text: string) => void }
       e.preventDefault()
       run(async () => {
         const recipients = to.split(/[\s,;]+/).filter(Boolean)
-        show(await api<Email>('PUT', 'email', { ...c, to: recipients, password, timezone }))
+        show(await api<Email>('PUT', 'email', { revision: email.revision, config: { ...c, to: recipients, password } }))
         return 'Saved'
       })
     }}>
@@ -65,6 +66,7 @@ export function EmailSettings({ describe }: { describe: (text: string) => void }
           <input type="number" required min={0} max={1440} value={Number.isNaN(c.gap) ? '' : c.gap}
             onChange={e => set({ gap: e.target.valueAsNumber })} /> <span className="unit">minutes</span>
         </Row>
+        <ZoneRow help="For the times in emails." zone={c.timezone} change={timezone => set({ timezone })} />
       </div>
       {error && <p className="error">Last problem: {error}</p>}
       {(last_sent || email.waiting > 0) && <p className="quiet">

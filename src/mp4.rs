@@ -215,7 +215,10 @@ pub fn first_seconds(path: &Path, limit: f64) -> Result<Option<Vec<u8>>> {
         let mut chunk_ticks = 0;
         for _ in 0..2 {
             let mut head = [0; 8];
-            if f.read_exact(&mut head).is_err() { break }
+            match f.read_exact(&mut head) {
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                r => r?,
+            }
             let size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
             if size < 8 { return Err("damaged clip".into()) }
             let start = pair.len() + 8;
