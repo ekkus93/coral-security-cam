@@ -21,6 +21,8 @@ pub const COPY: i64 = -1;
 /// `r time bytes visit from` before writing to a clip from this position, and
 /// `s time bytes visit from written` after that,
 /// each with a checksum, as the last one may be cut off anywhere.
+/// `p time visit` is there while it isn't known what was written for a visit
+/// from before there was a log. Nothing more may be written then, for a day.
 /// Times are in ms since 1970. Older versions had no `w`, `+` and `=` instead of
 /// `r` and `s`, and no checksum.
 pub struct Usage {
@@ -39,6 +41,8 @@ struct Write {
     bytes: u64,
     /// Not settled yet: number, visit and position.
     open: Option<(u64, i64, i64)>,
+    /// So much certainly was written, by what may only be the start of a number.
+    least: u64,
 }
 
 /// A write that was noted and has to be settled.
@@ -49,9 +53,14 @@ pub struct Ticket(u64);
 pub enum Refused { Limit, Failed(crate::Error) }
 impl<E: Into<crate::Error>> From<E> for Refused { fn from(e: E) -> Self { Refused::Failed(e.into()) } }
 
+/// Times and bytes, and visits.
+type First = (Vec<(i64, u64)>, Vec<i64>);
+
 #[derive(Default)]
 struct State {
     writes: Vec<Write>,
+    /// Visits that couldn't be counted so far, and since when.
+    missing: Vec<(i64, i64)>,
     tickets: u64,
     /// Lines that can wait for the next write. If they are lost, the clip tells the same.
     later: String,
@@ -69,13 +78,19 @@ impl State {
     /// cause a pass at every write.
     fn long(&self) -> bool { self.lines >= MANY.max(2 * self.kept) }
 
+    /// Fails while more may have been written lately than is known.
+    fn known(&self, now: i64) -> Result<()> {
+        let Some((visit, _)) = self.missing.iter().find(|m| m.1 > now - DAY_MS) else { return Ok(()) };
+        Err(format!("can't tell how much was recorded in the last day, because the clip of visit {visit} can't be read").into())
+    }
+
     fn recent(&self, now: i64) -> u64 { self.writes.iter().filter(|w| w.at > now - DAY_MS).map(|w| w.bytes).sum() }
 
     /// Takes in one line of the file; a damaged one is ignored. Without its
     /// settlement, a write counts as an interrupted one.
     fn read(&mut self, line: &str) {
         let (sign, numbers) = match line.split_once(' ') {
-            Some((new @ ("w" | "r" | "s"), _)) => match line.rsplit_once(' ') {
+            Some((new @ ("w" | "r" | "s" | "p"), _)) => match line.rsplit_once(' ') {
                 Some((text, sum)) if sum == format!("{:08x}", checksum(text)) => (new, &text[2..]),
                 _ => return,
             },
@@ -86,13 +101,14 @@ impl State {
         let Ok(n) = numbers.split(' ').map(|w| w.parse::<i64>()).collect::<std::result::Result<Vec<_>, _>>() else { return };
         if n.get(1).is_none_or(|b| *b < 0) { return }
         match (sign, n.len()) {
-            ("w", 2) => self.writes.push(Write { at: n[0], bytes: n[1] as u64, open: None }),
-            ("r", 4) => { self.tickets += 1; self.writes.push(Write { at: n[0], bytes: n[1] as u64, open: Some((self.tickets, n[2], n[3])) }) }
+            ("p", 2) => self.missing.push((n[1], n[0])),
+            ("w", 2) => self.writes.push(Write { at: n[0], bytes: n[1] as u64, open: None, least: 0 }),
+            ("r", 4) => { self.tickets += 1; self.writes.push(Write { at: n[0], bytes: n[1] as u64, open: Some((self.tickets, n[2], n[3])), least: 0 }) }
             ("s" | "old s", 5) if (0..=n[1]).contains(&n[4]) => {
-                // the number may have been cut off, which nothing else shows
-                if sign == "old s" && n[4] != n[1] && n[1].to_string().starts_with(&n[4].to_string()) { return }
+                // the number may have been cut off, which nothing else shows; then it was at least this
+                let cut = sign == "old s" && n[4] != n[1] && n[1].to_string().starts_with(&n[4].to_string());
                 let same = |w: &&mut Write| (w.at, w.bytes) == (n[0], n[1] as u64) && w.open.is_some_and(|(_, v, f)| (v, f) == (n[2], n[3]));
-                if let Some(w) = self.writes.iter_mut().rev().find(same) { (w.bytes, w.open) = (n[4] as u64, None) }
+                if let Some(w) = self.writes.iter_mut().rev().find(same) { if cut { w.least = n[4] as u64 } else { (w.bytes, w.open) = (n[4] as u64, None) } }
             }
             _ => {}
         }
@@ -103,10 +119,11 @@ impl State {
 fn line(text: &str) -> String { format!("{text} {:08x}\n", checksum(text)) }
 
 impl Usage {
-    /// `first` gives the writes of the last day if there is no file yet.
+    /// `first` gives the earlier writes if there is no file yet, and the visits
+    /// for which they can't be told; see `import`.
     /// Works without space for writing, or even a readable file; `reserve` then fails.
     /// Call this before any clip is changed, see `written`.
-    pub fn open(path: &Path, now: i64, first: impl FnOnce() -> Vec<(i64, u64)>) -> Self {
+    pub fn open(path: &Path, now: i64, first: impl FnOnce() -> First) -> Self {
         let mut s = State::default();
         let usage = Self { path: path.into(), state: Mutex::default(), #[cfg(test)] fail_sync: Default::default(), #[cfg(test)] fail_sync_after: u64::MAX.into() };
         if let Err(e) = usage.load(&mut s, now, first).and_then(|_| usage.tidy(&mut s, now)) {
@@ -116,27 +133,34 @@ impl Usage {
         usage
     }
 
-    fn load(&self, s: &mut State, now: i64, first: impl FnOnce() -> Vec<(i64, u64)>) -> Result<()> {
+    fn load(&self, s: &mut State, now: i64, first: impl FnOnce() -> First) -> Result<()> {
         match fs::read(&self.path) {
             // a line may be damaged if the disk was full or the power was cut
             Ok(b) => {
                 for line in String::from_utf8_lossy(&b).lines().filter(|l| !l.is_empty()) { s.read(line); s.lines += 1 }
                 s.kept = s.writes.iter().filter(|w| w.at > now - DAY_MS).count();
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => (s.writes, s.rewrite) = (first().into_iter().map(|(at, bytes)| Write { at, bytes, open: None }).collect(), true),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let (writes, missing) = first();
+                s.writes = writes.into_iter().map(|(at, bytes)| Write { at, bytes, open: None, least: 0 }).collect();
+                (s.missing, s.rewrite) = (missing.into_iter().map(|v| (v, now)).collect(), true);
+            }
             Err(e) => return Err(e.into()),
         }
         for w in &mut s.writes {
-            if let Some((_, visit, from)) = w.open.take() { (w.bytes, s.rewrite) = (self.written(visit, from, w.bytes), true) }
+            if let Some((_, visit, from)) = w.open.take() { (w.bytes, s.rewrite) = (self.written(visit, from, w.bytes, w.least), true) }
             // the clock was wrong; don't count these for longer than a day
             if w.at > now { (w.at, s.rewrite) = (now, true) }
         }
+        for m in &mut s.missing { if m.1 > now { (m.1, s.rewrite) = (now, true) } }
         s.loaded = true;
         Ok(())
     }
 
-    /// How much of an interrupted write was done; all of it if that isn't certain.
-    fn written(&self, visit: i64, from: i64, bytes: u64) -> u64 {
+    /// How much of an interrupted write was done; all of it if that isn't
+    /// certain. `least`: so much is known, but what shows it may be gone, as the
+    /// rest of a failed write is removed.
+    fn written(&self, visit: i64, from: i64, bytes: u64, least: u64) -> u64 {
         let done = || -> Result<u64> {
             let folder = Folder::open(self.path.parent().ok_or("no directory")?, visit)?.ok_or("deleted")?;
             let file = |name: &str| match folder.file(name) {
@@ -145,12 +169,33 @@ impl Usage {
                 Err(e) => Err(e),
             };
             let size = |f: Option<File>| f.map_or(Ok(0), |f| Ok::<_, crate::Error>(f.metadata()?.len()));
-            if from != COPY { return Ok(size(file("clip.mp4")?)?.saturating_sub(from as u64)) }
+            if from != COPY {
+                let clip = size(file("clip.mp4")?)?;
+                // it was longer than that before, so this isn't what was written to
+                if least > 0 && (clip == 0 || clip < from as u64) { return Err("shortened".into()) }
+                return Ok(clip.saturating_sub(from as u64));
+            }
             // the copy gets the clip's name once it is complete
             if let Some(f) = file("clip.tmp")? { return size(Some(f)) }
             Ok(if file("clip.mp4")?.is_some_and(|f| mp4::is_copy(&f).unwrap_or(true)) { bytes } else { 0 })
         };
-        done().map_or(bytes, |n| n.min(bytes))
+        done().map_or(bytes, |n| n.max(least).min(bytes))
+    }
+
+    /// Visits that `import` is needed for.
+    pub fn missing(&self) -> Vec<i64> { self.state.lock().unwrap().missing.iter().map(|m| m.0).collect() }
+
+    /// Counts what was written for a visit before there was a log, if that is
+    /// still missing: when and how much, or `None` if there is no clip.
+    pub fn import(&self, visit: i64, clip: Option<(i64, u64)>, now: i64) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        self.ready(&mut s, now)?;
+        let Some(i) = s.missing.iter().position(|m| m.0 == visit) else { return Ok(()) };
+        s.missing.remove(i);
+        s.writes.extend(clip.map(|(at, bytes)| Write { at: at.min(now), bytes, open: None, least: 0 }));
+        // both at once; until that works, a restart finds neither
+        s.rewrite = true;
+        self.compact(&mut s, now)
     }
 
     /// Bytes written in the 24 hours before `now`, or about to be.
@@ -160,7 +205,7 @@ impl Usage {
     pub fn check(&self, now: i64) -> Result<()> { self.ready(&mut self.state.lock().unwrap(), now) }
 
     fn ready(&self, s: &mut State, now: i64) -> Result<()> {
-        if !s.loaded { *s = State::default(); self.load(s, now, Vec::new)? }
+        if !s.loaded { *s = State::default(); self.load(s, now, Default::default)? }
         if s.rewrite { self.compact(s, now)? }
         Ok(())
     }
@@ -171,6 +216,7 @@ impl Usage {
     pub fn reserve(&self, now: i64, bytes: u64, limit: u64, visit: i64, from: i64) -> std::result::Result<Ticket, Refused> {
         let mut s = self.state.lock().unwrap();
         self.ready(&mut s, now)?;
+        s.known(now)?;
         if s.recent(now).saturating_add(bytes) > limit { return Err(Refused::Limit) }
         // it can wait if there is no space for it
         if s.long() && let Err(e) = self.compact(&mut s, now) { eprintln!("can't shorten {}: {e}", self.path.display()) }
@@ -182,7 +228,7 @@ impl Usage {
         }
         s.tickets += 1;
         let ticket = s.tickets;
-        s.writes.push(Write { at: now, bytes, open: Some((ticket, visit, from)) });
+        s.writes.push(Write { at: now, bytes, open: Some((ticket, visit, from)), least: 0 });
         Ok(Ticket(ticket))
     }
 
@@ -238,6 +284,7 @@ impl Usage {
     pub fn probe(&self, now: i64) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         self.ready(&mut s, now)?;
+        s.known(now)?;
         Ok(self.append(&mut s, "", true)?)
     }
 
@@ -248,13 +295,15 @@ impl Usage {
 
     fn compact(&self, s: &mut State, now: i64) -> Result<()> {
         s.writes.retain(|w| w.at > now - DAY_MS && w.bytes > 0 || w.open.is_some());
+        s.missing.retain(|m| m.1 > now - DAY_MS);
+        let missing = s.missing.iter().map(|(visit, at)| line(&format!("p {at} {visit}")));
         let text: String = s.writes.iter().map(|w| line(&match w.open {
             None => format!("w {} {}", w.at, w.bytes),
             Some((_, visit, from)) => format!("r {} {} {visit} {from}", w.at, w.bytes),
-        })).collect();
+        })).chain(missing).collect();
         write_atomic(&self.path, text.as_bytes())?;
         s.later.clear();
-        (s.lines, s.kept, s.rewrite) = (s.writes.len(), s.writes.len(), false);
+        (s.lines, s.kept, s.rewrite) = (s.writes.len() + s.missing.len(), s.writes.len(), false);
         Ok(())
     }
 
@@ -288,7 +337,7 @@ mod tests {
         let _ = fs::remove_file(&path);
         let hour = 3600 * 1000;
         let now = 100 * hour;
-        let u = Usage::open(&path, now, || vec![(now - 25 * hour, 1), (now - 23 * hour, 10)]);
+        let u = Usage::open(&path, now, || (vec![(now - 25 * hour, 1), (now - 23 * hour, 10)], vec![]));
         assert_eq!(u.recent(now), 10);
         u.add(now, 100).unwrap();
         // a damaged line, and one from when the clock was wrong
@@ -298,7 +347,7 @@ mod tests {
         // stays short
         for i in 0..MANY as i64 + 10 { u.add(now + 24 * hour + i, 1).unwrap() }
         assert!(fs::read_to_string(&path).unwrap().lines().filter(|l| !l.is_empty()).count() <= 2 * MANY + 20);
-        assert_eq!(Usage::open(&path, now + 25 * hour, Vec::new).recent(now + 25 * hour), MANY as u64 + 10);
+        assert_eq!(Usage::open(&path, now + 25 * hour, Default::default).recent(now + 25 * hour), MANY as u64 + 10);
         fs::remove_file(&path).unwrap();
     }
 
@@ -311,7 +360,7 @@ mod tests {
         let now = 100 * DAY_MS;
         fs::write(&path, (0..MANY).map(|i| format!("{} 1\n", now - i as i64)).collect::<String>()).unwrap();
         let first = file(&path);
-        let u = Usage::open(&path, now, Vec::new);
+        let u = Usage::open(&path, now, Default::default);
         let (mut last, mut replaced) = (first, 0);
         for i in 0..3 * MANY as i64 {
             u.add(now + i, 1).unwrap();
@@ -319,14 +368,14 @@ mod tests {
             if file(&path) != last { last = file(&path); replaced += 1 }
         }
         assert_eq!(replaced, 3, "at 4000, 6000 and 9000 lines, with two for each write");
-        assert_eq!(Usage::open(&path, now + 6000, Vec::new).recent(now + 6000), 4 * MANY as u64);
+        assert_eq!(Usage::open(&path, now + 6000, Default::default).recent(now + 6000), 4 * MANY as u64);
         // interrupted while replacing the file
         fs::write(path.with_extension("tmp"), "1 ").unwrap();
         let later = now + DAY_MS + 100;
-        let u = Usage::open(&path, later, Vec::new);
+        let u = Usage::open(&path, later, Default::default);
         let left = u.recent(later);
         u.add(later, 1).unwrap();
-        assert!(left == 3 * MANY as u64 - 101 && Usage::open(&path, later, Vec::new).recent(later) == left + 1);
+        assert!(left == 3 * MANY as u64 - 101 && Usage::open(&path, later, Default::default).recent(later) == left + 1);
         fs::remove_file(&path).unwrap();
     }
 
@@ -343,9 +392,9 @@ mod tests {
     fn counts_what_was_really_written() {
         let (path, visit) = with_clip("usage-correct", 100);
         // what a restart would find; puts the log back as it was
-        let again = || { let log = fs::read(&path).unwrap(); let n = Usage::open(&path, 2000, Vec::new).recent(2000); fs::write(&path, log).unwrap(); n };
+        let again = || { let log = fs::read(&path).unwrap(); let n = Usage::open(&path, 2000, Default::default).recent(2000); fs::write(&path, log).unwrap(); n };
         let grow = |n| fs::write(visit.join("clip.mp4"), vec![0; n]).unwrap();
-        let u = Usage::open(&path, 1000, Vec::new);
+        let u = Usage::open(&path, 1000, Default::default);
         // whole, not at all, and partly; whatever is only noted later
         for (at, bytes, written) in [(1000, 50, 50), (1001, 70, 0), (1002, 90, 30)] {
             let t = u.reserve(at, bytes, u64::MAX, 7, 100).unwrap();
@@ -386,10 +435,10 @@ mod tests {
         let clip = File::open(visit.join("clip.mp4")).unwrap();
         let found = mp4::inspect(clip.try_clone().unwrap(), mp4::Look::Full).unwrap().unwrap();
         // the program ends at each point, so each try starts with the same log
-        Usage::open(&path, 1000, Vec::new).add(1000, 5).unwrap();
+        Usage::open(&path, 1000, Default::default).add(1000, 5).unwrap();
         let first = fs::read(&path).unwrap();
-        let again = || Usage::open(&path, 2000, Vec::new).recent(2000);
-        let reserve = || { fs::write(&path, &first).unwrap(); Usage::open(&path, 1000, Vec::new).reserve(1001, found.size, u64::MAX, 7, COPY).unwrap() };
+        let again = || Usage::open(&path, 2000, Default::default).recent(2000);
+        let reserve = || { fs::write(&path, &first).unwrap(); Usage::open(&path, 1000, Default::default).reserve(1001, found.size, u64::MAX, 7, COPY).unwrap() };
         let _ = reserve();
         assert_eq!(again(), 5);
         let _ = reserve();
@@ -397,7 +446,7 @@ mod tests {
         assert_eq!(again(), 14);
         let _ = reserve();
         fs::remove_file(visit.join("clip.tmp")).unwrap();
-        mp4::copy(&visit.join("clip.mp4"), &clip, &found, |_| ()).unwrap();
+        mp4::copy_over(&visit.join("clip.mp4"), &clip, &found, |_| ()).unwrap();
         assert_eq!(again(), 5 + found.size);
         // nobody can tell any more
         let _ = reserve();
@@ -409,7 +458,7 @@ mod tests {
     fn reads_old_and_damaged_lines() {
         let (path, _) = with_clip("usage-lines", 10);
         fs::write(&path, "\n900 40\n\n+ 901 50 7 0\n\n+ 902 60 7 0\n= 902 60 7 0 20\n+ 903 5 7\n= 904 1 7 0 9\n= 902 60 7 0 -5\n+ 9 -3 7 0\n+\n=\n- 1 2\n905 -1\n").unwrap();
-        for _ in 0..2 { assert_eq!(Usage::open(&path, 1000, Vec::new).recent(1000), 40 + 10 + 20) }
+        for _ in 0..2 { assert_eq!(Usage::open(&path, 1000, Default::default).recent(1000), 40 + 10 + 20) }
         // replaced by lines that show whether they are complete
         assert_eq!(fs::read_to_string(&path).unwrap(), ["w 900 40", "w 901 10", "w 902 20"].map(line).concat());
     }
@@ -418,14 +467,14 @@ mod tests {
     fn a_failed_reservation_does_not_count() {
         let path = crate::test_dir().join("usage-sync.log");
         let _ = fs::remove_file(&path);
-        let u = Usage::open(&path, 1000, || vec![(900, 40)]);
+        let u = Usage::open(&path, 1000, || (vec![(900, 40)], vec![]));
         u.fail_sync.store(true, std::sync::atomic::Ordering::Relaxed);
         for at in [1000, 1001] { assert!(u.add(at, 400_753).is_err()) }
         assert!(u.probe(1002).is_err());
-        assert_eq!((u.recent(1002), Usage::open(&path, 1002, Vec::new).recent(1002)), (40, 40));
+        assert_eq!((u.recent(1002), Usage::open(&path, 1002, Default::default).recent(1002)), (40, 40));
         u.fail_sync.store(false, std::sync::atomic::Ordering::Relaxed);
         u.add(1003, 5).unwrap();
-        assert_eq!(Usage::open(&path, 1003, Vec::new).recent(1003), 45);
+        assert_eq!(Usage::open(&path, 1003, Default::default).recent(1003), 45);
         fs::remove_file(&path).unwrap();
     }
 
@@ -439,14 +488,14 @@ mod tests {
         let lock = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
         // no file yet, and none can be made: what is known isn't forgotten
         lock(&dir, 0o500);
-        let u = Usage::open(&path, 1000, || vec![(900, 40)]);
+        let u = Usage::open(&path, 1000, || (vec![(900, 40)], vec![]));
         assert!(u.recent(1000) == 40 && u.add(1000, 5).is_err() && u.recent(1000) == 40);
         lock(&dir, 0o700);
         u.add(1000, 5).unwrap();
-        assert_eq!(Usage::open(&path, 1000, Vec::new).recent(1000), 45);
+        assert_eq!(Usage::open(&path, 1000, Default::default).recent(1000), 45);
         // there, but unreadable for a while
         lock(&path, 0);
-        let u = Usage::open(&path, 1000, Vec::new);
+        let u = Usage::open(&path, 1000, Default::default);
         assert!(u.add(1000, 5).is_err());
         lock(&path, 0o600);
         u.add(1000, 5).unwrap();
@@ -458,7 +507,7 @@ mod tests {
     fn a_cut_off_line_is_noticed() {
         let (path, visit) = with_clip("usage-torn", 500_000);
         let now = 100 * DAY_MS;
-        let opened = |text: &str| { fs::write(&path, text).unwrap(); Usage::open(&path, now, Vec::new) };
+        let opened = |text: &str| { fs::write(&path, text).unwrap(); Usage::open(&path, now, Default::default) };
         let start = line(&format!("r {now} 400753 7 0"));
         let end = line(&format!("s {now} 400753 7 0 400753"));
         assert_eq!(opened(&format!("{start}{end}")).recent(now), 400_753);
@@ -467,7 +516,7 @@ mod tests {
             for rest in ["".to_string(), format!("\n{}", line(&format!("w {now} 5")))] {
                 let u = opened(&format!("{start}\n{}{rest}", &end[..cut]));
                 assert_eq!(u.recent(now), 400_753 + if rest.is_empty() { 0 } else { 5 }, "{cut}");
-                assert_eq!(Usage::open(&path, now, Vec::new).recent(now), u.recent(now));
+                assert_eq!(Usage::open(&path, now, Default::default).recent(now), u.recent(now));
             }
         }
         // a cut-off beginning was never followed by a write
@@ -485,7 +534,7 @@ mod tests {
         // deleted: all of it counts, until a day has passed
         fs::remove_dir_all(visit).unwrap();
         assert_eq!(opened(&start).recent(now), 400_753);
-        assert_eq!(Usage::open(&path, now + DAY_MS, Vec::new).recent(now + DAY_MS), 0);
+        assert_eq!(Usage::open(&path, now + DAY_MS, Default::default).recent(now + DAY_MS), 0);
     }
 
     #[test]
@@ -495,9 +544,64 @@ mod tests {
         let old: String = (0..1500).flat_map(|i| [format!("+ {} 10 7 0\n\n", now - i), format!("= {} 10 7 0 {}\n", now - i, i % 2 * 10)]).collect();
         fs::write(&path, format!("{old}{} 7\n", now - 5)).unwrap();
         // "0" isn't the start of "10", so these are certain
-        for _ in 0..2 { assert_eq!(Usage::open(&path, now, Vec::new).recent(now), 7507) }
-        let u = Usage::open(&path, now, Vec::new);
+        for _ in 0..2 { assert_eq!(Usage::open(&path, now, Default::default).recent(now), 7507) }
+        let u = Usage::open(&path, now, Default::default);
         for i in 0..2500 { u.add(now + i, 1).unwrap() }
-        assert_eq!(Usage::open(&path, now + 2500, Vec::new).recent(now + 2500), 7507 + 2500);
+        assert_eq!(Usage::open(&path, now + 2500, Default::default).recent(now + 2500), 7507 + 2500);
+    }
+
+    #[test]
+    fn a_number_that_may_be_cut_off_still_counts() {
+        let dir = crate::test_dir().join("usage-least");
+        let _ = fs::remove_dir_all(&dir);
+        let visit = dir.join("7");
+        fs::create_dir_all(&visit).unwrap();
+        let (now, log, clip) = (100 * DAY_MS, dir.join("usage.log"), visit.join("clip.mp4"));
+        let opened = |text: &str| { fs::write(&log, text).unwrap(); Usage::open(&log, now, || panic!("already there")) };
+        let (full, part) = (400_753, 4007);
+        for (from, size, expected) in [
+            // the rest was removed, or it was all written, or something between
+            (100, Some(100), part), (100, Some(100 + full), full), (100, Some(100 + 50_000), 50_000), (100, Some(9_000_000), full),
+            (0, Some(part), part),
+            // nothing tells any more
+            (100, Some(99), full), (100, None, full), (0, None, full),
+            (COPY, Some(5), part),
+        ] {
+            let _ = fs::remove_file(&clip);
+            if let Some(n) = size { File::create(&clip).unwrap().set_len(n).unwrap() }
+            let u = opened(&format!("\n+ {now} {full} 7 {from}\n= {now} {full} 7 {from} {part}\n"));
+            assert_eq!(u.recent(now), expected, "{from} {size:?}");
+            // it stays so, whatever happens to the clip
+            fs::write(&clip, "").unwrap();
+            for _ in 0..2 { assert_eq!(Usage::open(&log, now, || panic!("already there")).recent(now), expected) }
+        }
+        // these aren't cut off, or about something else
+        for (end, expected) in [("0", 0), ("4008", 4008), ("400753", full), ("400754", 0), ("4007530", 0)] {
+            assert_eq!(opened(&format!("\n+ {now} {full} 7 0\n= {now} {full} 7 0 {end}\n")).recent(now), expected, "{end}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_while_old_clips_are_not_counted() {
+        let log = crate::test_dir().join("usage-missing.log");
+        let _ = fs::remove_file(&log);
+        let now = 100 * DAY_MS;
+        let first = || (vec![(now - 1000, 10)], vec![5, 6]);
+        let again = |at| Usage::open(&log, at, || panic!("already there"));
+        let refused = |u: &Usage, at| matches!(u.reserve(at, 1, u64::MAX, 1, 0), Err(Refused::Failed(e)) if e.to_string().contains("visit")) && u.probe(at).is_err();
+        let u = Usage::open(&log, now, first);
+        assert!(refused(&u, now) && u.recent(now) == 10);
+        let u = again(now + 1);
+        assert_eq!(u.missing(), [5, 6]);
+        for _ in 0..2 { u.import(5, Some((now - 500, 873)), now).unwrap() }
+        assert!(refused(&u, now) && u.recent(now) == 883);
+        let u = again(now + 2);
+        assert!(u.missing() == [6] && refused(&u, now + 2));
+        // after a day it doesn't matter any more
+        let later = now + DAY_MS + 1;
+        assert!(u.reserve(later, 1, 100, 1, 0).is_ok());
+        let u = again(now + 3);
+        u.import(6, None, now).unwrap();
+        for _ in 0..2 { let u = again(now + 4); assert!(u.missing().is_empty() && u.probe(now).is_ok() && u.recent(now + 4) >= 883) }
     }
 }

@@ -1,6 +1,7 @@
 //! What the visit store and the emails have to agree on: which clips are safely
 //! stored, and which visit an email is being sent for right now.
 
+use crate::files::{FileId, Stamp};
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -8,14 +9,20 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 /// complete may not have reached the disk.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Clip {
-    /// Nothing is in doubt; the visit says whether there is a clip.
+    /// The visit says whether there is a clip. Nothing has looked at all of it yet.
     Stored,
+    /// All of this version was looked at and is right. `None` is for tests: any version.
+    Checked(Option<Stamp>),
     /// So many bytes from its start have reached the disk, while it grows.
     Early(u64),
     Pending,
     /// The store hasn't been able to look at this visit.
     Unknown,
 }
+
+/// What a visit's files have to agree with.
+#[derive(Debug, Clone, Copy)]
+pub struct Known { pub clip: Clip, /** Its directory. */ pub folder: Option<FileId> }
 
 #[derive(Default)]
 struct Inner {
@@ -25,6 +32,8 @@ struct Inner {
     /// Whether the clip is pending, for every visit in the store.
     visits: HashMap<i64, bool>,
     early: HashMap<i64, u64>,
+    folders: HashMap<i64, FileId>,
+    checked: HashMap<i64, Stamp>,
     /// For tests without a store.
     #[cfg(test)]
     trusting: bool,
@@ -34,13 +43,15 @@ impl Inner {
     fn clip(&self, visit: i64) -> Clip {
         if let Some(bytes) = self.early.get(&visit) { return Clip::Early(*bytes) }
         #[cfg(test)]
-        if self.trusting && !self.visits.contains_key(&visit) { return Clip::Stored }
+        if self.trusting && !self.visits.contains_key(&visit) { return Clip::Checked(None) }
         match self.visits.get(&visit) {
             None => Clip::Unknown,
             Some(true) => Clip::Pending,
-            Some(false) => Clip::Stored,
+            Some(false) => self.checked.get(&visit).map_or(Clip::Stored, |s| Clip::Checked(Some(*s))),
         }
     }
+
+    fn known(&self, visit: i64) -> Known { Known { clip: self.clip(visit), folder: self.folders.get(&visit).copied() } }
 }
 
 /// Its lock is always the last one taken, and never held while the network is used.
@@ -55,6 +66,17 @@ impl Shared {
 
     pub fn clip(&self, visit: i64) -> Clip { self.lock().clip(visit) }
 
+    pub fn known(&self, visit: i64) -> Known { self.lock().known(visit) }
+
+    /// From now on, only this directory is the visit's.
+    pub fn bind(&self, visit: i64, folder: FileId) { self.lock().folders.insert(visit, folder); }
+
+    /// Which version of the clip is right, if any.
+    pub fn set_checked(&self, visit: i64, clip: Option<Stamp>) {
+        let mut s = self.lock();
+        match clip { Some(c) => s.checked.insert(visit, c), None => s.checked.remove(&visit) };
+    }
+
     pub fn set_pending(&self, visit: i64, pending: bool) { self.lock().visits.insert(visit, pending); }
 
     pub fn set_early(&self, visit: i64, bytes: Option<u64>) {
@@ -67,14 +89,16 @@ impl Shared {
         let mut s = self.lock();
         s.visits.remove(&visit);
         s.early.remove(&visit);
+        s.folders.remove(&visit);
+        s.checked.remove(&visit);
     }
 
     /// Lets an email for this visit go if `check` agrees. From then on until
     /// `ended`, it counts as being sent: nothing can tell exactly when Gmail
     /// gets it, so a cancellation has to wait until the attempt is over.
-    pub fn allow(&self, visit: i64, check: impl FnOnce(Clip) -> bool) -> bool {
+    pub fn allow(&self, visit: i64, check: impl FnOnce(Known) -> bool) -> bool {
         let mut s = self.lock();
-        let yes = check(s.clip(visit));
+        let yes = check(s.known(visit));
         if yes {
             s.attempts += 1;
             s.sending = Some((visit, s.attempts));

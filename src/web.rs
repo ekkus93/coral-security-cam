@@ -443,6 +443,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn events_go_on_while_others_wait_for_the_disk() {
+        let app = server_app("web-test-20");
+        let r = router(app.clone());
+        let res = send(&r, "POST", "/api/login", "", HERE, r#"{"user":"ann","password":"correct horse"}"#).await;
+        let cookie = res.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+        // a change is being saved
+        let (locked, saved) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let a = app.clone();
+        let saver = std::thread::spawn(move || { let _s = a.settings.write().unwrap(); locked.0.send(()).unwrap(); let _ = saved.1.recv(); });
+        locked.1.recv().unwrap();
+        let (r2, c2) = (r.clone(), cookie.clone());
+        let waiting = tokio::spawn(async move { send(&r2, "GET", "/api/settings", &c2, None, "").await.status() });
+        let setup = { let (r, c) = (r.clone(), cookie.clone()); tokio::spawn(async move { send(&r, "POST", "/api/setup", &c, HERE, r#"{"action":"learn","minutes":1,"keep":true}"#).await.status() }) };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // all of this runs on a single thread
+        let events = tokio::time::timeout(Duration::from_secs(5), send(&r, "GET", "/api/events", &cookie, None, "")).await.unwrap();
+        assert_eq!((events.status(), waiting.is_finished(), setup.is_finished()), (StatusCode::OK, false, false));
+        saved.0.send(()).unwrap();
+        assert_eq!((waiting.await.unwrap(), setup.await.unwrap()), (StatusCode::OK, StatusCode::OK));
+        saver.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_visit_in_the_wrong_place_is_neither_shown_nor_deleted() {
+        let app = server_app("web-test-21");
+        let r = router(app.clone());
+        let res = send(&r, "POST", "/api/login", "", HERE, r#"{"user":"ann","password":"correct horse"}"#).await;
+        let cookie = res.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+        app.store.add(Visit { id: 7, end: Some(9), people: 1, ..Visit::default() }).unwrap();
+        let (five, seven, aside) = (app.store.path(5), app.store.path(7), app.data.join("aside"));
+        std::fs::copy(five.join("clip.mp4"), seven.join("clip.mp4")).unwrap();
+        assert_eq!(send(&r, "GET", "/api/visits/5/clip.mp4", &cookie, None, "").await.status(), StatusCode::PARTIAL_CONTENT);
+        std::fs::rename(&five, &aside).unwrap();
+        std::fs::rename(&seven, &five).unwrap();
+        for (method, file) in [("GET", "/clip.mp4"), ("GET", "/snapshot.jpg"), ("DELETE", "")] {
+            assert!(!send(&r, method, &format!("/api/visits/5{file}"), &cookie, HERE, "").await.status().is_success(), "{method} {file}");
+        }
+        assert!(five.join("clip.mp4").exists() && aside.join("clip.mp4").exists());
+        std::fs::rename(&five, &seven).unwrap();
+        std::fs::rename(&aside, &five).unwrap();
+        assert_eq!(send(&r, "DELETE", "/api/visits/5", &cookie, HERE, "").await.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
     async fn login_then_use() {
         let r = server("web-test-2");
         assert_eq!(send(&r, "POST", "/api/login", "", HERE, r#"{"user":"bob","password":"correct horse"}"#).await.status(), 401);

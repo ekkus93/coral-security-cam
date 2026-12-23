@@ -15,3 +15,5 @@ const chip = (change: Partial<Status>) => {
 test('a visit with the id zero is running', () => expect(chip({ visit: 0 })).toBe('Starting to record'))
 
 test('a start at time zero is a time', () => expect(chip({ pause: 'schedule', starts: 0 })).toMatch(/^Starts .*12:00/))
+
+test('gaps in the video are reported', () => expect(chip({ visit: 1, pause: 'overload' })).toBe('Video has gaps: too much to do'))

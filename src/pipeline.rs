@@ -8,7 +8,7 @@ use crate::{
     camera::Camera,
     convert::{Chroma, JpegEncoder, draw_boxes, yuyv_to_planar_420, yuyv_to_rgb_average},
     detect::{Detection, Detector},
-    files::{in_place, sync_dir, write_atomic},
+    files::{Folder, in_place, sync_dir, write_atomic},
     gate::{Gate, Period, Stamp, allowed},
     mail::{CLIP_SECONDS, Mail},
     mp4::{Mp4Writer, Sample, TIMESCALE, sample_from_annex_b},
@@ -584,7 +584,9 @@ impl<'a> Watcher<'a> {
         // keep the clearest picture of the first ten seconds
         if best > r.best + BETTER && now - r.visit.start < 10_000 {
             r.best = best;
-            let dir = app.store.path(id);
+            // open until both are saved
+            let folder = app.store.folder(id)?.ok_or("the visit's directory is gone")?;
+            let dir = folder.path();
             save_picture(&dir.join("snapshot.jpg"), &self.enc.encode(&f.data, WIDTH, HEIGHT)?);
             if r.reported { save_picture(&dir.join("alert.jpg"), &with_boxes(&mut self.enc, f, &boxes)?) }
         }
@@ -818,7 +820,7 @@ impl Drop for Written<'_> {
     }
 }
 
-struct Clip { id: i64, writer: Mp4Writer, stopped: bool, mailed: bool }
+struct Clip { id: i64, /** Where the writer's path leads. */ folder: Folder, writer: Mp4Writer, stopped: bool, mailed: bool }
 
 /// Why a clip can't go on.
 type Stopped = (Pause, crate::Error);
@@ -860,8 +862,16 @@ fn write_clips(app: &App, rx: &mpsc::Receiver<Write>, backlog: &Backlog) -> Resu
     for msg in rx {
         match msg {
             Write::Open(id) => {
-                let writer = Mp4Writer::new(&app.store.path(id).join("clip.mp4"), WIDTH as u16, HEIGHT as u16);
-                clip = Some(Clip { id, writer, stopped: false, mailed: false });
+                match app.store.folder(id).and_then(|f| f.ok_or_else(|| "its directory is gone".into())) {
+                    Ok(folder) => {
+                        let writer = Mp4Writer::new(&folder.path().join("clip.mp4"), WIDTH as u16, HEIGHT as u16);
+                        clip = Some(Clip { id, folder, writer, stopped: false, mailed: false });
+                    }
+                    Err(e) => {
+                        eprintln!("no clip for visit {id}: {e}");
+                        app.capture.lock().unwrap().stopped = Some((id, Pause::Storage));
+                    }
+                }
             }
             Write::Chunk(encoded) => {
                 let encoded = encoded.recv()?;
@@ -874,7 +884,7 @@ fn write_clips(app: &App, rx: &mpsc::Receiver<Write>, backlog: &Backlog) -> Resu
                     app.capture.lock().unwrap().stopped = Some((c.id, why));
                 }
                 if !c.mailed && c.writer.seconds() >= CLIP_SECONDS {
-                    match c.writer.sync().and_then(|_| Ok(sync_dir(&app.store.path(c.id))?)) {
+                    match c.writer.sync().and_then(|_| Ok(sync_dir(&c.folder.path())?)) {
                         Ok(()) => {
                             c.mailed = true;
                             app.store.shared.set_early(c.id, Some(c.writer.size()));
@@ -893,22 +903,22 @@ fn write_clips(app: &App, rx: &mpsc::Receiver<Write>, backlog: &Backlog) -> Resu
 
 /// Completes a clip. It is only shown or sent once it is safely stored; until
 /// then `App::recover` goes on trying.
-fn close(app: &App, Clip { id, writer, .. }: Clip) {
-    let path = app.store.path(id);
+fn close(app: &App, Clip { id, folder, writer, .. }: Clip) {
     app.store.shared.set_early(id, None);
     // this also removes what a failed write left, which may still be needed to tell how much that was
     let finished = app.store.usage.check(now_ms()).and_then(|_| writer.finish()).and_then(|seconds| {
         app.store.usage.flush();
         // what can't be played is kept for a rescue by hand
-        let clip = path.join("clip.mp4");
-        if std::fs::metadata(&clip).is_ok_and(|m| m.len() == 0) { let _ = std::fs::remove_file(&clip); }
-        sync_dir(&path)?;
+        let _ = folder.remove_own("clip.mp4", |f| f.metadata().is_ok_and(|m| m.len() == 0));
+        sync_dir(&folder.path())?;
         Ok(seconds)
     });
     let stored = match finished {
         Ok(seconds) => {
             let seconds = (seconds > 0.0).then_some(seconds);
             if let Err(e) = app.store.update(id, |v| (v.clip_seconds, v.saving) = (seconds, false)) { eprintln!("can't save visit {id}: {e}") }
+            // all of it, once, before it is shown or sent; `recover` does it again if this fails
+            if seconds.is_some() && let Err(e) = app.store.clip(id) { eprintln!("can't check the clip of visit {id}: {e}") }
             seconds.is_some()
         }
         // what can still be read may not be on the disk, so a check isn't enough
@@ -1150,7 +1160,7 @@ mod tests {
             }).collect());
             let mut there = true;
             for (i, (ms, person)) in frames.into_iter().enumerate() {
-                if i == BEFORE { tx.send(start_clip(&app, now_ms(), 1)).unwrap() }
+                if i == BEFORE { tx.send(start_clip(app, now_ms(), 1)).unwrap() }
                 if person != there {
                     // let the recorder catch up before this changes
                     thread::sleep(Duration::from_millis(50));
@@ -1374,6 +1384,7 @@ mod tests {
             film(2, 20);
             assert_eq!(pause(), None);
             // ends with the queues full
+            wait_for("the disk", || backlog.unwritten.load(Relaxed) == 0);
             let stalled = disk.lock().unwrap();
             film(2, 100);
             tx.send(Record::Stop).unwrap();
@@ -1530,9 +1541,10 @@ mod tests {
 
     /// A clip of two seconds that isn't finished.
     fn two_seconds(app: &App, id: i64) -> Clip {
-        let mut writer = Mp4Writer::new(&app.store.path(id).join("clip.mp4"), 1280, 720);
+        let folder = app.store.folder(id).unwrap().unwrap();
+        let mut writer = Mp4Writer::new(&folder.path().join("clip.mp4"), 1280, 720);
         for _ in 0..2 { writer.write_chunk(&[crate::mp4::fake(6, 1, true, 90_000)], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap() }
-        Clip { id, writer, stopped: false, mailed: false }
+        Clip { id, folder, writer, stopped: false, mailed: false }
     }
 
     #[test]

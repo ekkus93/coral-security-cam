@@ -2,12 +2,13 @@
 //! to a visit without being led to other files.
 
 use crate::Result;
+use serde::{Deserialize, Serialize};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The new content is in place, but a power cut could still bring back the old
 /// one. Only a complete new `write_atomic` makes that certain, as the system
@@ -47,7 +48,11 @@ pub mod broken {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     static DIRS: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
-    pub fn is(dir: &Path) -> bool { DIRS.lock().unwrap().iter().any(|d| d == dir) }
+    pub fn is(dir: &Path) -> bool {
+        // may be named by its descriptor
+        let real = std::fs::canonicalize(dir).unwrap_or_default();
+        DIRS.lock().unwrap().iter().any(|d| d == dir || *d == real)
+    }
     pub fn set(dir: &Path, broken: bool) {
         let mut all = DIRS.lock().unwrap();
         all.retain(|d| d != dir);
@@ -62,6 +67,30 @@ pub fn checksum(text: &str) -> u32 { text.bytes().fold(0x811c_9dc5, |h, b| (h ^ 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileId { dev: u64, ino: u64 }
 
+impl FileId {
+    pub fn of(m: &fs::Metadata) -> Self { Self { dev: m.dev(), ino: m.ino() } }
+}
+
+/// To know a file again after a restart. For files that never change. The
+/// default fits none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Mark { ino: u64, len: u64, modified: (i64, i64) }
+
+impl Mark {
+    pub fn of(f: &File) -> io::Result<Self> {
+        let m = f.metadata()?;
+        Ok(Self { ino: m.ino(), len: m.len(), modified: (m.mtime(), m.mtime_nsec()) })
+    }
+}
+
+/// Something else is where a visit or one of its files was. Nothing is done to either.
+#[derive(Debug)]
+pub struct Replaced(pub String);
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{}, so it is left alone", self.0) }
+}
+impl std::error::Error for Replaced {}
+
 /// Changes whenever the file or its content does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp { pub id: FileId, len: u64, changed: (i64, i64), modified: (i64, i64) }
@@ -69,7 +98,7 @@ pub struct Stamp { pub id: FileId, len: u64, changed: (i64, i64), modified: (i64
 impl Stamp {
     pub fn of(f: &File) -> io::Result<Self> {
         let m = f.metadata()?;
-        Ok(Self { id: FileId { dev: m.dev(), ino: m.ino() }, len: m.len(), changed: (m.ctime(), m.ctime_nsec()), modified: (m.mtime(), m.mtime_nsec()) })
+        Ok(Self { id: FileId::of(&m), len: m.len(), changed: (m.ctime(), m.ctime_nsec()), modified: (m.mtime(), m.mtime_nsec()) })
     }
 }
 
@@ -90,6 +119,15 @@ impl Folder {
 
     pub fn id(&self) -> io::Result<FileId> { Ok(Stamp::of(&self.0)?.id) }
 
+    /// Fails if it is another one than the visit had before, if that is known.
+    pub fn bound(self, known: Option<FileId>) -> Result<Self> {
+        if let Some(k) = known && self.id()? != k { return Err(Replaced("the directory of a visit was replaced".into()).into()) }
+        Ok(self)
+    }
+
+    /// Leads to this directory as long as it is open, whatever has its name.
+    pub fn path(&self) -> PathBuf { format!("/proc/self/fd/{}", self.0.as_raw_fd()).into() }
+
     /// Only a plain file of its own, not a link to one of another visit.
     pub fn file(&self, name: &str) -> io::Result<File> {
         // doesn't wait for the other end of a pipe
@@ -105,24 +143,60 @@ impl Folder {
         Ok(b)
     }
 
-    /// Removes a file unless it is a link, or another one than `known`. Does
-    /// nothing if there is none.
-    pub fn remove(&self, name: &str, known: Option<FileId>) -> io::Result<()> {
-        let f = match self.file(name) {
+    /// Removes a file unless it is a link. Does nothing if there is none.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        match self.file(name) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             f => f?,
         };
-        if known.is_some_and(|k| Stamp::of(&f).map(|s| s.id).ok() != Some(k)) { return Err(io::Error::other(format!("{name} was replaced"))) }
         let name = CString::new(name)?;
         // SAFETY: the directory is open and the name is a C string.
         if unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) } != 0 { return Err(io::Error::last_os_error()) }
         Ok(())
     }
 
+    /// Removes a file only if it is the right one, even if another one gets its
+    /// name meanwhile. Does nothing if there is none.
+    pub fn remove_own(&self, name: &str, own: impl Fn(&File) -> bool) -> Result<()> {
+        let replaced = || Replaced(format!("{name} was replaced"));
+        // under this name nobody replaces it; may be left by an interruption
+        let aside = format!("{name}~");
+        let there = |name: &str| match self.file(name) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            f => f.map(|f| Some(own(&f))),
+        };
+        if there(&aside)? == Some(true) { self.remove(&aside)? }
+        match there(name)? {
+            None => return Ok(()),
+            Some(false) => return Err(replaced().into()),
+            Some(true) => self.rename(name, &aside, libc::RENAME_NOREPLACE)?,
+        }
+        if there(&aside)? == Some(true) { return Ok(self.remove(&aside)?) }
+        self.rename(&aside, name, libc::RENAME_NOREPLACE)?;
+        Err(replaced().into())
+    }
+
+    /// Puts the file `new` in the place of `name`, if that is still the one that
+    /// is known. Otherwise both stay.
+    pub fn replace(&self, name: &str, new: &str, known: FileId) -> Result<()> {
+        self.rename(new, name, libc::RENAME_EXCHANGE)?;
+        let old = || Ok::<_, io::Error>(Stamp::of(&self.file(new)?)?.id);
+        if old().is_ok_and(|id| id == known) { return Ok(self.remove(new)?) }
+        self.rename(new, name, libc::RENAME_EXCHANGE)?;
+        Err(Replaced(format!("{name} was replaced")).into())
+    }
+
+    fn rename(&self, from: &str, to: &str, how: u32) -> io::Result<()> {
+        let (from, to, dir) = (CString::new(from)?, CString::new(to)?, self.0.as_raw_fd());
+        // SAFETY: the directory is open and the names are C strings.
+        if unsafe { libc::renameat2(dir, from.as_ptr(), dir, to.as_ptr(), how) } != 0 { return Err(io::Error::last_os_error()) }
+        Ok(())
+    }
+
     /// Names of everything in it.
     pub fn names(&self) -> io::Result<Vec<String>> {
         // the same directory, not whatever has its name now
-        fs::read_dir(format!("/proc/self/fd/{}", self.0.as_raw_fd()))?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect()
+        fs::read_dir(self.path())?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect()
     }
 }
 
@@ -198,7 +272,7 @@ mod tests {
         assert!(std::process::Command::new("mkfifo").arg(dir.join("1/pipe")).status().unwrap().success());
         for name in ["soft", "hard", "dir", "pipe"] {
             assert!(one.read(name).is_err_and(|e| e.kind() != ErrorKind::NotFound), "{name}");
-            assert!(one.remove(name, None).is_err(), "{name}");
+            assert!(one.remove(name).is_err(), "{name}");
             assert!(fs::symlink_metadata(dir.join("1").join(name)).is_ok(), "{name}");
         }
         symlink("2", dir.join("4")).unwrap();
@@ -211,11 +285,44 @@ mod tests {
         let known = Stamp::of(&one.file("p.jpg").unwrap()).unwrap().id;
         fs::write(dir.join("new"), "n").unwrap();
         fs::rename(dir.join("new"), dir.join("old/p.jpg")).unwrap();
-        assert!(one.remove("p.jpg", Some(known)).is_err());
+        assert!(one.remove_own("p.jpg", |f| Stamp::of(f).unwrap().id == known).is_err());
         assert_eq!(one.read("p.jpg").unwrap(), b"n");
-        one.remove("p.jpg", None).unwrap();
-        one.remove("p.jpg", None).unwrap();
+        one.remove("p.jpg").unwrap();
+        one.remove("p.jpg").unwrap();
         assert!(!one.names().unwrap().contains(&"p.jpg".to_string()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_was_swapped_stays() {
+        let dir = fresh("swapped");
+        fs::create_dir(dir.join("1")).unwrap();
+        let (one, at) = (Folder::open(&dir, 1).unwrap().unwrap(), |n: &str| dir.join("1").join(n));
+        for (n, text) in [("a", "old"), ("b", "other")] { fs::write(at(n), text).unwrap() }
+        let old = Mark::of(&one.file("a").unwrap()).unwrap();
+        let own = |f: &File| Mark::of(f).unwrap() == old;
+        // swapped right after the first look
+        let looks = std::cell::Cell::new(0);
+        assert!(one.remove_own("a", |f| {
+            let yes = own(f);
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 { fs::rename(at("a"), at("moved")).unwrap(); fs::rename(at("b"), at("a")).unwrap() }
+            yes
+        }).unwrap_err().is::<Replaced>());
+        assert_eq!((fs::read(at("a")).unwrap(), one.names().unwrap().len()), (b"other".to_vec(), 2));
+        // interrupted after it was put aside
+        fs::rename(at("moved"), at("a~")).unwrap();
+        assert!(one.remove_own("a", own).is_err() && !at("a~").exists() && at("a").exists());
+        // a copy only replaces what it was made from
+        fs::write(at("a.tmp"), "copy").unwrap();
+        let known = Stamp::of(&one.file("a").unwrap()).unwrap().id;
+        fs::rename(at("a"), at("first")).unwrap();
+        fs::write(at("a"), "new").unwrap();
+        assert!(one.replace("a", "a.tmp", known).unwrap_err().is::<Replaced>());
+        assert_eq!((fs::read(at("a")).unwrap(), fs::read(at("a.tmp")).unwrap()), (b"new".to_vec(), b"copy".to_vec()));
+        fs::rename(at("first"), at("a")).unwrap();
+        one.replace("a", "a.tmp", known).unwrap();
+        assert!(fs::read(at("a")).unwrap() == b"copy" && !at("a.tmp").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

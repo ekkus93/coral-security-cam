@@ -23,6 +23,26 @@ pub struct Ids { files: [PathBuf; 2], next: Mutex<Option<(i64, i64)>> }
 impl Ids {
     pub fn new(visits: &Path) -> Self { Self { files: ["next-id", "next-id-2"].map(|f| visits.join(f)), next: Mutex::default() } }
 
+    /// Notes where the numbers start, so that it shows later if that gets lost.
+    /// `new`: there is nothing from an earlier start.
+    pub fn prepare(&self, new: bool) {
+        if !self.files.iter().all(|f| fs::symlink_metadata(f).is_err_and(|e| e.kind() == ErrorKind::NotFound)) { return }
+        if !new {
+            eprintln!("The files next-id and next-id-2, with the numbers that visits have had, are missing. New visits get numbers from a random place, \
+                so it is very unlikely, but not impossible, that an old link leads to a new visit. Restore one of the files from a backup to be certain.");
+        }
+        // `next` tries again
+        if let Err(e) = self.load().and_then(|n| self.write(n)) { eprintln!("can't note where the numbers of visits start: {e}") }
+    }
+
+    /// Says that no visit has reached this number. Twice, so that either one is enough.
+    fn write(&self, end: i64) -> Result<()> {
+        let text = end.to_string();
+        let text = format!("{text} {:08x}\n", checksum(&text));
+        for f in &self.files { write_atomic(f, text.as_bytes())? }
+        Ok(())
+    }
+
     /// Fails rather than giving out a number that may have been used.
     pub fn next(&self) -> Result<i64> {
         let mut state = self.next.lock().unwrap();
@@ -31,10 +51,7 @@ impl Ids {
         if next == end {
             end = next + BLOCK;
             if end > END { return Err("there are no numbers left for visits".into()) }
-            let text = end.to_string();
-            let text = format!("{text} {:08x}\n", checksum(&text));
-            // both, so that either one is enough
-            for f in &self.files { write_atomic(f, text.as_bytes())? }
+            self.write(end)?;
         }
         *state = Some((next + 1, end));
         Ok(next)
@@ -143,6 +160,27 @@ mod tests {
             Ids::new(&dir).next().unwrap()
         }).collect();
         assert_eq!(starts.len(), 20);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn notes_the_start_before_the_first_visit() {
+        let dir = fresh("prepare");
+        Ids::new(&dir).prepare(true);
+        assert!(["next-id", "next-id-2"].iter().all(|f| dir.join(f).exists()), "losing one of them must be noticed");
+        let first = Ids::new(&dir).next().unwrap();
+        // doesn't touch what is there, whatever state it is in
+        for (one, other) in [("next-id", "next-id-2"), ("next-id-2", "next-id")] {
+            fs::write(dir.join(one), "damaged").unwrap();
+            let (kept, saved) = (fs::read(dir.join(other)).unwrap(), dir.join("saved"));
+            Ids::new(&dir).prepare(false);
+            assert!(fs::read(dir.join(one)).unwrap() == b"damaged" && fs::read(dir.join(other)).unwrap() == kept);
+            fs::rename(dir.join(other), &saved).unwrap();
+            Ids::new(&dir).prepare(false);
+            assert!(Ids::new(&dir).next().is_err());
+            fs::rename(saved, dir.join(other)).unwrap();
+            assert!(Ids::new(&dir).next().unwrap() > first);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

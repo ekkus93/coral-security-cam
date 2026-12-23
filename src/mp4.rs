@@ -535,9 +535,9 @@ pub fn is_copy(file: &File) -> std::io::Result<bool> {
 }
 
 /// Completes a clip: writes what was found in it, without an unfinished end and
-/// with its length, to a new file that replaces it. Also for data that may not
-/// have reached the disk although it can still be read. On failure the clip
-/// stays as it was; also returns the bytes that were written all the same.
+/// with its length, to a new file next to it, ending in `.tmp`, that can replace
+/// it. Also for data that may not have reached the disk although it can still be
+/// read. On failure also returns the bytes that were written all the same.
 /// `file` is the clip that was looked at. `progress` gets the bytes of each write.
 pub fn copy(path: &Path, file: &File, found: &Found, mut progress: impl FnMut(u64)) -> std::result::Result<(), (u64, crate::Error)> {
     let tmp = path.with_extension("tmp");
@@ -568,8 +568,7 @@ pub fn copy(path: &Path, file: &File, found: &Found, mut progress: impl FnMut(u6
         }
         #[cfg(test)]
         if crate::files::broken::is(&tmp) { return Err("sync failed".into()) }
-        to.sync_all()?;
-        Ok(std::fs::rename(&tmp, path)?)
+        Ok(to.sync_all()?)
     };
     let r = run();
     // not removed here: until the caller has noted the bytes, the file tells them
@@ -586,6 +585,12 @@ pub fn fake(size: usize, mark: u8, key: bool, duration: u32) -> Sample {
 }
 
 #[cfg(test)]
+pub fn copy_over(path: &Path, file: &File, found: &Found, progress: impl FnMut(u64)) -> std::result::Result<(), (u64, crate::Error)> {
+    copy(path, file, found, progress)?;
+    std::fs::rename(path.with_extension("tmp"), path).map_err(|e| (found.size, e.into()))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -594,7 +599,7 @@ mod tests {
         let file = File::open(path)?;
         let Some(f) = inspect(file.try_clone()?, Look::Full)? else { return Ok(None) };
         if !f.complete {
-            copy(path, &file, &f, |_| ()).map_err(|e| e.1)?;
+            copy_over(path, &file, &f, |_| ()).map_err(|e| e.1)?;
             assert_eq!(inspect(File::open(path)?, Look::Full)?, Some(Found { complete: true, copied: true, seconds: f.seconds, size: f.size, duration_at: f.duration_at, ms: f.ms }));
         }
         Ok(Some(f.seconds))
@@ -741,28 +746,28 @@ mod tests {
         let found = inspect(file(), Look::Full).unwrap().unwrap();
         assert!(found.complete && !found.copied && found.size == data.len() as u64 && !is_copy(&file()).unwrap());
         let first = std::fs::metadata(&path).unwrap().ino();
-        copy(&path, &file(), &found, |_| ()).unwrap();
+        copy_over(&path, &file(), &found, |_| ()).unwrap();
         assert!(plain(&path) == data && std::fs::metadata(&path).unwrap().ino() != first && is_copy(&file()).unwrap());
         // a full disk, a clip that became shorter, and a name that is taken
         std::fs::write(&path, &data).unwrap();
         let tmp = path.with_extension("tmp");
         std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
-        assert_eq!(copy(&path, &file(), &found, |_| ()).unwrap_err().0, 0, "never through a link");
+        assert_eq!(copy_over(&path, &file(), &found, |_| ()).unwrap_err().0, 0, "never through a link");
         std::fs::remove_file(&tmp).unwrap();
         // the file that was looked at, whatever has its name now
         let looked_at = file();
         std::fs::rename(&path, path.with_extension("old")).unwrap();
         std::fs::write(&path, b"other").unwrap();
-        copy(&path, &looked_at, &found, |_| ()).unwrap();
+        copy_over(&path, &looked_at, &found, |_| ()).unwrap();
         assert!(plain(&path) == data);
         std::fs::write(&path, &data).unwrap();
         std::fs::write(&path, &data[..100_000]).unwrap();
-        assert_eq!(copy(&path, &file(), &found, |_| ()).unwrap_err().0, 65536);
+        assert_eq!(copy_over(&path, &file(), &found, |_| ()).unwrap_err().0, 65536);
         assert_eq!(std::fs::metadata(&tmp).unwrap().len(), 65536, "tells what was written");
         std::fs::remove_file(&tmp).unwrap();
         assert!(std::fs::read(&path).unwrap() == data[..100_000]);
         std::fs::create_dir(&tmp).unwrap();
-        assert_eq!(copy(&path, &file(), &found, |_| ()).unwrap_err().0, 0);
+        assert_eq!(copy_over(&path, &file(), &found, |_| ()).unwrap_err().0, 0);
         std::fs::remove_dir(&tmp).unwrap();
         // only what is known to be safe goes into an email
         std::fs::write(&path, &data).unwrap();

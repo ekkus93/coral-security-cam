@@ -102,7 +102,8 @@ If one of its emails is just being sent, the change or deletion waits until that
 over: usually a few seconds, but longer on a bad connection. That email may still
 arrive, but nothing is sent after the change is confirmed.
 
-A clip is only sent once it is safely stored. If the camera stopped before that,
+A finished clip is only sent once it is safely stored and all of it has been checked.
+The first 30 seconds of a longer visit are sent while it goes on. If the camera stopped before that,
 the next start repairs and sends it, up to two days after the visit began. After
 Gmail has taken an email, the camera notes that on its disk, and tries until it
 works. If the camera loses power, or stops, before then, that email may come twice.
@@ -110,6 +111,7 @@ An alert that can't be stored is kept in memory and tried again every 20 seconds
 An email isn't sent at all while that can't be noted, as on a read-only disk. If its
 visit can't be read for a while, or doesn't fit the email, it is tried again for two
 days. Pictures and clips are only sent if they are the visit's own files, not links.
+A test email isn't sent while it is uncertain whether the settings were saved.
 
 If the settings were changed in another tab meanwhile, saving is refused, so that
 an old page can't bring back a recipient who was removed.
@@ -136,6 +138,21 @@ of `journalctl -u coral-security-cam` tell what is wrong.
   played. It is kept as `visits/NUMBER/clip.mp4` until the visit is deleted.
 - **A visit is missing after a start:** its files couldn't be read. Nothing of it is
   deleted, and the camera tries again every minute.
+- **A visit can't be opened or deleted, and the messages say that something was
+  replaced:** its directory or a file in it isn't the one the camera had before, as
+  after restoring a backup while it runs. It leaves both alone. Put the right one
+  back. If the new one is right, restart the camera. A picture that was replaced is
+  kept until its visit is deleted.
+- **Video has gaps, or stops because of the storage, and goes on later:** the disk
+  or the processor couldn't keep up. The camera keeps about a minute of video in
+  memory for a slow disk and leaves out the rest; the messages tell how much. The
+  live view goes on.
+- **Nothing is recorded, and the messages say "can't tell how much was recorded":**
+  `visits/usage.log` is gone and an old clip can't be read. Make it readable, or wait
+  a day.
+- **The messages say that `next-id` and `next-id-2` are missing:** visits go on, with
+  numbers from a random place. It is very unlikely, but not impossible, that an old
+  link then leads to a new visit. Only a backup of one of the files rules that out.
 - **No visits are recorded, and the messages mention `next-id`:** both files with the
   next visit number are damaged. Restore one of them from a backup. If you have none,
   delete both `visits/next-id` and `visits/next-id-2`; numbers then start at a random

@@ -1,5 +1,5 @@
 export type Person = { score: number; bbox: [number, number, number, number]; ignored: boolean }
-export type Pause = 'setup' | 'off' | 'schedule' | 'nobody' | 'clip_limit' | 'daily_limit' | 'storage'
+export type Pause = 'setup' | 'off' | 'schedule' | 'nobody' | 'clip_limit' | 'daily_limit' | 'storage' | 'overload'
 export type Status = {
   occupied: boolean; since: number; people: Person[]
   /** The running visit, which can go on without video. */

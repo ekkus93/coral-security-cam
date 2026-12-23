@@ -37,6 +37,7 @@ const PAUSES: Record<Pause, [IconName, string]> = {
   clip_limit: ['check', 'Longest clip reached'],
   daily_limit: ['disk', 'Daily video limit reached'],
   storage: ['disk', "No video: can't use the storage"],
+  overload: ['heat', 'Video has gaps: too much to do'],
 }
 
 export function Live({ status, connected }: { status?: Status; connected: boolean }) {
