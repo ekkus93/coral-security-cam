@@ -1,13 +1,17 @@
 pub mod camera;
 pub mod convert;
 pub mod detect;
+pub mod files;
 pub mod gate;
+pub mod ids;
 pub mod mail;
 pub mod mp4;
 pub mod pipeline;
 pub mod schedule;
 pub mod settings;
 pub mod shared;
+#[cfg(test)]
+mod small_disk;
 pub mod setup;
 pub mod sysinfo;
 pub mod usage;

@@ -10,7 +10,7 @@ export type Status = {
   visits: number
   temperature: number; free_mb: number | null
 }
-/** `id` is a random number that never changes; `start` is when it began, in ms since 1970. */
+/** `id` never changes and is never used again; `start` is when it began, in ms since 1970. */
 export type Visit = { id: number; start: number; end: number | null; people: number; clip_seconds: number | null; saving: boolean; key: number }
 export type Zone = { x: number; y: number; w: number; h: number }
 /** Minutes since midnight. `to` before `from` ends the next day. */

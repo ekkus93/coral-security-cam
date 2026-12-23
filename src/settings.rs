@@ -3,9 +3,7 @@
 use crate::{Result, detect::Detection, schedule::Schedule};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::fs::{self, File};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::Path;
 
 /// Rectangle in fractions of the picture.
@@ -119,18 +117,6 @@ impl Settings {
         let (x, y) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         self.ignore.iter().any(|z| z.contains(x, y))
     }
-}
-
-/// Replaces a file so that a power cut leaves either the old or the new one.
-pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    // some of these files hold secrets: for this user only
-    let mut f = File::options().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    fs::rename(&tmp, path)?;
-    // so that the new content survives a power cut
-    Ok(crate::mp4::sync_dir(path.parent().ok_or("no directory")?)?)
 }
 
 #[cfg(test)]

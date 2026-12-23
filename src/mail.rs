@@ -1,7 +1,7 @@
 //! Email alerts through Gmail. Alerts wait in a directory until they are
 //! sent, so they survive network failures and restarts.
 
-use crate::{Result, mp4, pipeline::now_ms, settings::write_atomic, shared::{Clip, Shared}, visits::{NEW_IDS, Visit}};
+use crate::{Result, files::{FileId, Folder, Stamp, in_place, sync_dir, write_atomic}, ids::NEW_IDS, mp4, pipeline::now_ms, shared::{Clip, Shared}, visits::Visit};
 use lettre::{
     Message, SmtpTransport,
     message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType},
@@ -10,8 +10,7 @@ use lettre::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Write;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -25,6 +24,8 @@ const SNAPSHOT_MS: i64 = 3000;
 const GIVE_UP_MS: i64 = 48 * 3600 * 1000;
 /// An email goes out without its picture if that can't be read for this long.
 const PICTURE_WAIT_MS: i64 = 10 * 60_000;
+/// How often to try again what couldn't be written.
+const AGAIN: Duration = Duration::from_secs(20);
 /// In a visit's directory: that it was reported, and to whom.
 const REPORTED: &str = "mail.json";
 
@@ -112,34 +113,19 @@ struct Job {
     done: bool,
 }
 
-/// What emails need to know about their visit.
-#[derive(Deserialize)]
-struct Parent {
-    /// Must fit the directory, see `parent`.
-    id: i64,
-    #[serde(default)]
-    start: i64,
-    #[serde(default)]
-    key: u32,
-    end: Option<i64>,
-    #[serde(default)]
-    saving: bool,
-    clip_seconds: Option<f64>,
-}
-
 /// What to do with a waiting email.
 #[derive(Debug, PartialEq)]
 enum Fate {
     Send,
     /// Was sent, isn't wanted any more, or its visit was deleted.
     Drop,
-    /// Its clip isn't safely stored yet.
+    /// Its clip isn't safely stored yet, or the store doesn't know the visit yet.
     Later,
-    /// Its visit can't be read right now.
+    /// Its visit can't be read right now, or isn't the one the email is about.
     Unknown(String),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Reported { from: String, to: Vec<String>, /** The clip was queued or isn't wanted. */ clip: bool, /** For the clip. */ #[serde(default)] permit: u64 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -161,22 +147,16 @@ impl From<Message> for Letter {
     fn from(m: Message) -> Self { Self { envelope: m.envelope().clone(), text: m.formatted() } }
 }
 
-/// The last word on an email. A cancellation comes either before `allowed`,
-/// which then says no, or after `enter`.
-struct Turn<'a> { check: &'a dyn Fn() -> bool, shared: Option<&'a Shared> }
-
-impl Turn<'_> {
-    /// Ask right before sending. After a yes, call `enter` at once.
-    fn allowed(&self) -> bool { (self.check)() }
-    fn enter(&self) { if let Some(s) = self.shared { s.started() } }
-}
+/// The last word on an email. Ask right before sending. After a yes, a
+/// cancellation waits until the attempt is over, however it ends.
+type Turn<'a> = &'a dyn Fn() -> bool;
 
 /// Also if sending panics.
 struct Ended<'a>(&'a Shared);
 impl Drop for Ended<'_> { fn drop(&mut self) { self.0.ended() } }
 
 /// Returns false without sending the email if that isn't allowed.
-type Send = Box<dyn Fn(&Config, &Letter, &Turn) -> std::result::Result<bool, Failure> + std::marker::Send + Sync>;
+type Send = Box<dyn Fn(&Config, &Letter, Turn) -> std::result::Result<bool, Failure> + std::marker::Send + Sync>;
 
 /// The files of waiting emails.
 #[derive(Default)]
@@ -186,7 +166,7 @@ struct Outbox {
     /// Can't be read right now.
     unreadable: Option<String>,
     /// Look like ours, but don't say reliably what to send to whom.
-    unverified: Vec<PathBuf>,
+    unverified: Vec<(PathBuf, Name)>,
     /// Left by an interruption; such an email was never queued.
     unfinished: Vec<PathBuf>,
 }
@@ -195,7 +175,7 @@ struct Outbox {
 #[derive(Debug)]
 struct Stuck(String);
 impl std::fmt::Display for Stuck {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Can't read what belongs to an email: {}", self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Emails are waiting because of a problem with the storage: {}", self.0) }
 }
 impl std::error::Error for Stuck {}
 
@@ -207,12 +187,35 @@ struct State {
     retry: bool,
     /// Files of jobs that were dealt with, until they are surely gone.
     done: HashMap<PathBuf, Done>,
+    /// Emails whose files couldn't be written so far, and when to try again.
+    unqueued: (Vec<Job>, Option<Instant>),
+    /// What couldn't be noted with the visits.
+    reports: HashMap<i64, Reported>,
+    /// The last visit that was reported, if its file couldn't be written.
+    last: Option<i64>,
+    /// The settings are in effect, but the file may not survive a power cut.
+    unsynced: bool,
 }
 
 struct Done {
     job: Job,
     /// The file says so too, so that this isn't forgotten.
     noted: bool,
+    /// The picture that was sent.
+    picture: Option<FileId>,
+}
+
+/// What was read for an email, to see whether it is still the same later.
+struct Source { folder: FileId, file: Option<(String, FileId)> }
+
+impl Source {
+    fn unchanged(&self, visits: &Path, visit: i64) -> bool {
+        let same = || -> Result<bool> {
+            let Some(folder) = Folder::open(visits, visit)? else { return Ok(false) };
+            Ok(folder.id()? == self.folder && match &self.file { None => true, Some((name, id)) => Stamp::of(&folder.file(name)?)?.id == *id })
+        };
+        same().unwrap_or(false)
+    }
 }
 
 pub struct Mail {
@@ -230,7 +233,7 @@ impl Mail {
     pub fn open(data: &Path, shared: Arc<Shared>) -> Result<Self> { Self::with_shared(data, shared, Box::new(gmail)) }
 
     #[cfg(test)]
-    fn with_sender(data: &Path, send: Send) -> Result<Self> { Self::with_shared(data, Arc::default(), send) }
+    fn with_sender(data: &Path, send: Send) -> Result<Self> { Self::with_shared(data, Shared::trusting().into(), send) }
 
     fn with_shared(data: &Path, shared: Arc<Shared>, send: Send) -> Result<Self> {
         fs::create_dir_all(data.join("outbox"))?;
@@ -239,7 +242,7 @@ impl Mail {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), false),
             Err(e) => return Err(e.into()),
         };
-        let mail = Self { data: data.into(), state: Mutex::new(State { config, saved, status: Status::default(), retry: false, done: HashMap::new() }), changed: Condvar::new(), shared, send };
+        let mail = Self { data: data.into(), state: Mutex::new(State { config, saved, status: Status::default(), retry: false, done: HashMap::new(), unqueued: Default::default(), reports: HashMap::new(), last: None, unsynced: false }), changed: Condvar::new(), shared, send };
         // on a full or read-only disk the rest still works, and `cancel` runs
         // again before each email
         let unknown = mail.tidy().unwrap_or_else(|e| { eprintln!("email: can't tidy up: {e}"); 0 });
@@ -260,20 +263,34 @@ impl Mail {
         let revision = config.revision;
         let mut config = serde_json::json!(config);
         for private in ["revision", "permits"] { config.as_object_mut().map(|c| c.remove(private)); }
-        serde_json::json!({ "revision": revision, "saved": s.saved, "config": config, "has_password": has_password, "waiting": self.outbox().map_or(0, |o| o.jobs.iter().filter(|j| self.fate(&s, j) != Fate::Drop).count()), "status": s.status })
+        serde_json::json!({ "revision": revision, "saved": s.saved, "config": config, "has_password": has_password, "waiting": self.outbox().map_or(0, |o| o.jobs.iter().chain(&s.unqueued.0).filter(|j| self.fate(&s, j) != Fate::Drop).count()), "status": s.status })
     }
 
     /// Saves an edit of the settings with this revision. Returns false, and
-    /// changes nothing, if they have changed since.
+    /// changes nothing, if they have changed since. Waits for an email that is
+    /// being sent if this cancels it. After an `Unsynced` error the edit is in
+    /// effect all the same.
     pub fn edit(&self, revision: u64, new: Config) -> Result<bool> {
         let mut s = self.state.lock().unwrap();
+        // what happened to the last change has to be certain first
+        self.settle_config(&mut s)?;
         if s.config.revision != revision { return Ok(false) }
-        self.replace(&mut s, new)?;
-        Ok(true)
+        let before = s.config.permits;
+        let saved = self.replace(&mut s, new);
+        if !in_place(&saved) { return saved.map(|_| true) }
+        let cancels = s.config.permits != before;
+        drop(s);
+        // others needn't wait for this
+        if cancels { self.shared.settle(None) }
+        if let Err(e) = self.cancel(&mut self.state.lock().unwrap()) { eprintln!("email: can't look for cancelled emails: {e}") }
+        saved.map(|_| true)
     }
 
     #[cfg(test)]
-    pub fn save(&self, new: Config) -> Result<()> { self.replace(&mut self.state.lock().unwrap(), new) }
+    pub fn save(&self, new: Config) -> Result<()> {
+        let revision = self.state.lock().unwrap().config.revision;
+        self.edit(revision, new).map(|ok| assert!(ok))
+    }
 
     /// An empty password keeps the old one, but only for the same account.
     fn replace(&self, s: &mut State, mut new: Config) -> Result<()> {
@@ -284,14 +301,20 @@ impl Mail {
         new.check()?;
         new.follow(&s.config);
         // this also cancels what is no longer wanted; the rest is tidying
-        write_atomic(&self.data.join("email.json"), &serde_json::to_vec_pretty(&new)?)?;
-        (s.config, s.saved) = (new, true);
-        // from here on, nothing begins that was allowed by the old settings
-        self.shared.settle();
-        if let Err(e) = self.cancel(s) { eprintln!("email: can't look for cancelled emails: {e}") }
+        let r = self.write_config(&new);
+        if !in_place(&r) { return r }
+        (s.config, s.saved, s.unsynced) = (new, true, r.is_err());
         s.status.error = None;
         s.retry = true;
         self.changed.notify_all();
+        r
+    }
+
+    fn write_config(&self, c: &Config) -> Result<()> { write_atomic(&self.data.join("email.json"), &serde_json::to_vec_pretty(c)?) }
+
+    /// Makes sure that the file has what is in effect. Until then, nothing is sent.
+    fn settle_config(&self, s: &mut State) -> Result<()> {
+        if s.unsynced { self.write_config(&s.config)?; s.unsynced = false }
         Ok(())
     }
 
@@ -303,46 +326,65 @@ impl Mail {
         }
         let text = "This is a test from your room camera. Email alerts can reach you.";
         let message = compose(&config, "Room camera test", text, None)?;
-        (self.send)(&config, &message.into(), &Turn { check: &|| true, shared: None }).map(drop).map_err(|f| match f { Failure::Later(e) | Failure::Refused(e) => e.into() })
+        (self.send)(&config, &message.into(), &|| true).map(drop).map_err(|f| match f { Failure::Later(e) | Failure::Refused(e) => e.into() })
     }
 
     /// Someone came in. Queues the alert unless the last one was too recent;
-    /// returns whether it did.
+    /// returns whether it did. Storage problems don't stop it, only its waiting
+    /// or a clip may get lost in a restart then.
     pub fn arrived(&self, visit: i64) -> Result<bool> {
         let mut s = self.state.lock().unwrap();
         if !s.config.enabled { return Ok(false) }
-        let Some(at) = self.parent(visit)?.map(|p| p.start) else { return Ok(false) };
+        let Some((_, v)) = Visit::read(&self.visits(), visit)? else { return Ok(false) };
         let last_file = self.data.join("last-alert");
-        let last: i64 = fs::read_to_string(&last_file).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+        let last = s.last.or_else(|| fs::read_to_string(&last_file).ok()?.trim().parse().ok());
         // a last alert in the future means that the clock was wrong
-        if (0..i64::from(s.config.gap) * 60_000).contains(&(at - last)) { return Ok(false) }
-        write_atomic(&last_file, at.to_string().as_bytes())?;
-        self.write_reported(visit, &Reported { from: s.config.from.clone(), to: s.config.to.clone(), clip: !s.config.clip, permit: Kind::Clip.permit(&s.config) })?;
-        self.queue(&mut s, visit, at, Kind::Arrival)?;
+        if last.is_some_and(|l| (0..i64::from(s.config.gap) * 60_000).contains(&(v.start - l))) { return Ok(false) }
+        s.last = Some(v.start);
+        if let Err(e) = write_atomic(&last_file, v.start.to_string().as_bytes()) { eprintln!("email: can't save {}: {e}", last_file.display()) }
+        let r = Reported { from: s.config.from.clone(), to: s.config.to.clone(), clip: !s.config.clip, permit: Kind::Clip.permit(&s.config) };
+        if let Err(e) = self.write_reported(visit, &r) {
+            eprintln!("email: can't note that visit {visit} was reported: {e}");
+            s.reports.insert(visit, r);
+        }
+        self.queue(&mut s, &v, v.start, Kind::Arrival);
         Ok(true)
     }
 
-    /// The first seconds of a visit's clip are on disk. Asking again is harmless.
+    /// The first seconds of a visit's clip are on disk. Asking again is
+    /// harmless, and needed after an error.
     pub fn clip_ready(&self, visit: i64) -> Result<()> {
         let mut s = self.state.lock().unwrap();
-        // not reported, or already deleted
-        let Some(mut r) = fs::read(self.dir(visit).join(REPORTED)).ok().and_then(|b| serde_json::from_slice::<Reported>(&b).ok()) else { return Ok(()) };
+        let Some((folder, v)) = Visit::read(&self.visits(), visit)? else { s.reports.remove(&visit); return Ok(()) };
+        let reported = match s.reports.get(&visit) {
+            Some(r) => Some(r.clone()),
+            None => match folder.read(REPORTED) {
+                Ok(b) => Some(serde_json::from_slice(&b).map_err(|e| format!("{REPORTED} of visit {visit}: {e}"))?),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            },
+        };
+        let Some(mut r) = reported else { return Ok(()) };
         let c = &s.config;
         if r.clip || !c.enabled || !c.clip || r.permit != Kind::Clip.permit(c) || (&r.from, &r.to) != (&c.from, &c.to) { return Ok(()) }
-        let Some(at) = self.parent(visit)?.map(|p| p.start) else { return Ok(()) };
-        // done again after an interruption in between, this gives the same file
-        let job = self.queue(&mut s, visit, at, Kind::Clip)?;
+        let job = self.job(&s, &v, v.start, Kind::Clip);
         r.clip = true;
-        // without the note, a later start would queue it again
-        self.write_reported(visit, &r).inspect_err(|_| self.done(&mut s, &job))
+        // Without the note, it would be queued again. So neither or both; a job
+        // that was written before an interruption is the same file again.
+        match self.write_job(&mut s, &job).and_then(|_| self.write_reported(visit, &r)) {
+            Ok(()) => { s.reports.remove(&visit); Ok(()) }
+            Err(e) => { self.done(&mut s, &job, None); Err(e) }
+        }
     }
 
-    /// Queues clips that were ready, or repaired, but not queued before the
-    /// last stop.
-    pub fn resume(&self, visits: &[Visit], now: i64) {
+    /// Queues clips that were ready, or repaired, but not queued so far.
+    /// Returns whether nothing is left to try again.
+    pub fn resume(&self, visits: &[Visit], now: i64) -> bool {
+        let mut all = true;
         for v in visits.iter().filter(|v| v.end.is_some() && !v.saving && v.clip_seconds.is_some() && now - v.start <= GIVE_UP_MS) {
-            if let Err(e) = self.clip_ready(v.id) { eprintln!("can't queue the clip of visit {}: {e}", v.id) }
+            if let Err(e) = self.clip_ready(v.id) { eprintln!("can't queue the clip of visit {}: {e}", v.id); all = false }
         }
+        all
     }
 
     pub fn wants_more(&self) -> bool {
@@ -354,26 +396,51 @@ impl Mail {
     pub fn more(&self, visit: i64, at: i64, people: usize, jpeg: &[u8]) -> Result<()> {
         let mut s = self.state.lock().unwrap();
         if !(s.config.enabled && s.config.more) { return Ok(()) }
+        let Some((_, v)) = Visit::read(&self.visits(), visit)? else { return Ok(()) };
         // the clock may have been set back to a time that another email has
-        let at = (at..).find(|at| !self.outbox_file(visit, *at, Kind::More(people)).exists()).unwrap_or(at);
+        let taken = |at| { let f = self.outbox_file(visit, at, Kind::More(people)); f.exists() || s.unqueued.0.iter().any(|j| self.job_file(j) == f) };
+        let at = (at..).find(|at| !taken(*at)).unwrap_or(at);
         // kept with the visit, so that it is deleted with it
-        write_atomic(&self.dir(visit).join(more_picture(at)), jpeg)?;
-        self.queue(&mut s, visit, at, Kind::More(people)).map(drop)
+        let picture = self.visits().join(visit.to_string()).join(more_picture(at));
+        if let Err(e) = write_atomic(&picture, jpeg) { eprintln!("email: can't save {}: {e}", picture.display()) }
+        self.queue(&mut s, &v, at, Kind::More(people));
+        Ok(())
     }
 
-    fn dir(&self, visit: i64) -> PathBuf { self.data.join("visits").join(visit.to_string()) }
+    fn visits(&self) -> PathBuf { self.data.join("visits") }
 
-    fn write_reported(&self, visit: i64, r: &Reported) -> Result<()> { write_atomic(&self.dir(visit).join(REPORTED), &serde_json::to_vec(r)?) }
+    fn write_reported(&self, visit: i64, r: &Reported) -> Result<()> { write_atomic(&self.visits().join(visit.to_string()).join(REPORTED), &serde_json::to_vec(r)?) }
+
+    fn job(&self, s: &State, v: &Visit, at: i64, kind: Kind) -> Job {
+        let c = &s.config;
+        Job { visit: v.id, at, kind, from: c.from.clone(), to: c.to.clone(), permit: kind.permit(c), key: v.key, done: false }
+    }
+
+    fn write_job(&self, s: &mut State, job: &Job) -> Result<()> {
+        let file = self.job_file(job);
+        write_atomic(&file, &serde_json::to_vec(job)?)?;
+        s.done.remove(&file);
+        self.changed.notify_all();
+        Ok(())
+    }
 
     /// Call with the state locked, so that the job matches the settings.
-    fn queue(&self, s: &mut State, visit: i64, at: i64, kind: Kind) -> Result<Job> {
-        let c = &s.config;
-        let key = self.parent(visit)?.map_or(0, |p| p.key);
-        let job = Job { visit, at, kind, from: c.from.clone(), to: c.to.clone(), permit: kind.permit(c), key, done: false };
-        write_atomic(&self.job_file(&job), &serde_json::to_vec(&job)?)?;
-        s.done.remove(&self.job_file(&job));
-        self.changed.notify_all();
-        Ok(job)
+    fn queue(&self, s: &mut State, v: &Visit, at: i64, kind: Kind) {
+        let job = self.job(s, v, at, kind);
+        if let Err(e) = self.write_job(s, &job) {
+            eprintln!("email: can't queue the {kind:?} email for visit {}, trying again: {e}", v.id);
+            s.unqueued.0.push(job);
+            s.unqueued.1 = Some(Instant::now() + AGAIN);
+        }
+    }
+
+    /// Tries again to queue what couldn't be written.
+    fn requeue(&self, s: &mut State) {
+        if s.unqueued.1.is_none_or(|t| Instant::now() < t) { return }
+        for job in std::mem::take(&mut s.unqueued).0 {
+            if self.fate(s, &job) == Fate::Drop { continue }
+            if self.write_job(s, &job).is_err() { s.unqueued.0.push(job); s.unqueued.1 = Some(Instant::now() + AGAIN) }
+        }
     }
 
     fn job_file(&self, j: &Job) -> PathBuf { self.outbox_file(j.visit, j.at, j.kind) }
@@ -384,27 +451,6 @@ impl Mail {
         self.data.join("outbox").join(if visit < NEW_IDS { format!("{at}-{kind}.json") } else { format!("{at}-{visit}-{kind}.json") })
     }
 
-    /// `None` if the visit was deleted. Only a missing file means that.
-    fn parent(&self, visit: i64) -> Result<Option<Parent>> {
-        let file = self.dir(visit).join("visit.json");
-        match fs::read(&file) {
-            Ok(b) => {
-                let mut p: Parent = serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))?;
-                if p.id != visit { return Err(format!("{} is about visit {}", file.display(), p.id).into()) }
-                if p.start == 0 { p.start = p.id }
-                Ok(Some(p))
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", file.display()).into()),
-        }
-    }
-
-    /// Whether this is the directory of a visit, or what is left of a deleted
-    /// one, and not a link to another place.
-    fn is_visit(&self, visit: i64) -> bool {
-        fs::symlink_metadata(self.dir(visit)).is_ok_and(|m| m.is_dir()) && self.parent(visit).is_ok()
-    }
-
     /// A job may be sent if it wasn't sent yet, still goes to the same people,
     /// they wanted it all the time, and its visit wasn't deleted.
     fn fate(&self, s: &State, j: &Job) -> Fate { self.fate_with(s, j, self.shared.clip(j.visit)) }
@@ -413,17 +459,21 @@ impl Mail {
         let c = &s.config;
         let wanted = match j.kind { Kind::Arrival => true, Kind::Clip => c.clip, Kind::More(_) => c.more };
         if s.done.contains_key(&self.job_file(j)) || !c.enabled || !wanted || j.permit != j.kind.permit(c) || (&j.from, &j.to) != (&c.from, &c.to) { return Fate::Drop }
-        match self.parent(j.visit) {
-            Ok(Some(p)) if p.key != j.key => Fate::Drop,
-            Ok(Some(p)) if !matches!(j.kind, Kind::More(_)) && p.start != j.at => Fate::Drop,
-            Ok(Some(_)) if j.kind == Kind::Clip && clip == Clip::Pending => Fate::Later,
+        let v = match Visit::read(&self.visits(), j.visit) {
+            Ok(Some((_, v))) => v,
+            Ok(None) => return Fate::Drop,
+            Err(e) => return Fate::Unknown(e.to_string()),
+        };
+        if let Err(e) = belongs(j, &v) { return Fate::Unknown(e.to_string()) }
+        match clip {
+            Clip::Unknown => Fate::Later,
+            _ if j.kind != Kind::Clip => Fate::Send,
             // the first seconds may be sent while the clip goes on
-            Ok(Some(_)) if matches!(clip, Clip::Early(_)) => Fate::Send,
-            Ok(Some(p)) if j.kind == Kind::Clip && p.end.is_some() && p.saving => Fate::Later,
-            Ok(Some(p)) if j.kind == Kind::Clip && p.end.is_some() && p.clip_seconds.is_none() => Fate::Drop,
-            Ok(Some(_)) => Fate::Send,
-            Ok(None) => Fate::Drop,
-            Err(e) => Fate::Unknown(e.to_string()),
+            Clip::Early(_) => Fate::Send,
+            Clip::Pending => Fate::Later,
+            Clip::Stored if v.end.is_some() && v.saving => Fate::Later,
+            Clip::Stored if v.end.is_some() && v.clip_seconds.is_none() => Fate::Drop,
+            Clip::Stored => Fate::Send,
         }
     }
 
@@ -434,13 +484,13 @@ impl Mail {
         let mut o = Outbox::default();
         for path in paths {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let Some(unfinished) = queue_file(&name) else { continue };
+            let Some(name) = Name::read(&name) else { continue };
             if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) { continue }
-            if unfinished { o.unfinished.push(path); continue }
+            if name.unfinished { o.unfinished.push(path); continue }
             match fs::read(&path) {
                 Ok(b) => match serde_json::from_slice::<Job>(&b) {
                     Ok(j) if self.job_file(&j) == path && (matches!(j.kind, Kind::More(_)) || j.visit == j.at || j.visit >= NEW_IDS) => if j.done { o.done.push(j) } else { o.jobs.push(j) },
-                    _ => o.unverified.push(path),
+                    _ => o.unverified.push((path, name)),
                 },
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => o.unreadable = Some(format!("{}: {e}", path.display())),
@@ -449,11 +499,12 @@ impl Mail {
         Ok(o)
     }
 
-    /// Forgets a job that was sent or won't be. It isn't sent again even if
-    /// its file can't be removed.
-    fn done(&self, s: &mut State, j: &Job) {
+    /// Forgets a job that was sent, with this picture, or won't be. It isn't
+    /// sent again even if its file can't be removed.
+    fn done(&self, s: &mut State, j: &Job, picture: Option<FileId>) {
         let file = self.job_file(j);
-        s.done.insert(file.clone(), Done { job: j.clone(), noted: false });
+        s.unqueued.0.retain(|j| self.job_file(j) != file);
+        s.done.insert(file.clone(), Done { job: j.clone(), noted: j.done, picture });
         if let Err(e) = self.forget(s, &file) { eprintln!("email: can't remove {}: {e}", file.display()) }
     }
 
@@ -461,19 +512,42 @@ impl Mail {
     /// was dealt with. Until its file is gone, each pass tries again.
     fn forget(&self, s: &mut State, file: &Path) -> Result<()> {
         let Some(d) = s.done.get_mut(file) else { return Ok(()) };
-        if let Err(e) = remove(file).and_then(|_| Ok(mp4::sync_dir(&self.data.join("outbox"))?)) {
-            // may be possible all the same, and once is enough
-            if !d.noted {
-                let marked = serde_json::to_vec(&Job { done: true, ..d.job.clone() })?;
-                overwrite(file, &marked).map_err(|also| format!("{e}; nor change it: {also}"))?;
-                d.noted = true;
+        // While it isn't certain whose picture that is, the job stays: without
+        // it, nothing would tell the next start that the picture isn't a leftover.
+        let owner = self.owner(&d.job, d.picture);
+        let folder = match owner.and_then(|f| { remove(file)?; sync_dir(&self.data.join("outbox"))?; Ok(f) }) {
+            Ok(f) => f,
+            Err(e) => {
+                // may be possible all the same, and once is enough
+                if !d.noted && fs::symlink_metadata(file).is_ok() {
+                    let marked = serde_json::to_vec(&Job { done: true, ..d.job.clone() })?;
+                    overwrite(file, &marked).map_err(|also| format!("{e}; nor change it: {also}"))?;
+                    d.noted = true;
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        let Some(Done { job: j, .. }) = s.done.remove(file) else { return Ok(()) };
+        };
+        let Some(Done { job: j, picture, .. }) = s.done.remove(file) else { return Ok(()) };
         // the next start removes it otherwise
-        if let Kind::More(_) = j.kind && self.is_visit(j.visit) { let _ = remove(&self.dir(j.visit).join(more_picture(j.at))); }
+        if let Some(f) = folder && let Err(e) = f.remove(&more_picture(j.at), picture) { eprintln!("email: left a picture of visit {} alone: {e}", j.visit) }
         Ok(())
+    }
+
+    /// Where the picture is that was made only for this email. `None` if there
+    /// is none. Fails unless it certainly belongs to the email.
+    fn owner(&self, j: &Job, sent: Option<FileId>) -> Result<Option<Folder>> {
+        if !matches!(j.kind, Kind::More(_)) { return Ok(None) }
+        let name = more_picture(j.at);
+        let Some(folder) = Folder::open(&self.visits(), j.visit)? else { return Ok(None) };
+        let file = match folder.file(&name) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            f => f?,
+        };
+        let v = Visit::read(&self.visits(), j.visit)?;
+        let Some((folder, v)) = v else { return Ok(None) };
+        belongs(j, &v)?;
+        if sent.is_some_and(|s| Stamp::of(&file).map(|f| f.id).ok() != Some(s)) { return Err(format!("{name} of visit {} was replaced", j.visit).into()) }
+        Ok(Some(folder))
     }
 
     fn forget_all(&self, s: &mut State) {
@@ -485,12 +559,13 @@ impl Mail {
     fn cancel(&self, s: &mut State) -> Result<Outbox> {
         // even if the rest fails
         self.forget_all(s);
+        self.requeue(s);
         let mut o = self.outbox()?;
         // from before the last start
-        for j in &o.done { if !s.done.contains_key(&self.job_file(j)) { self.done(s, j) } }
+        for j in &o.done { if !s.done.contains_key(&self.job_file(j)) { self.done(s, j, None) } }
         o.jobs.retain(|j| {
             let fate = self.fate(s, j);
-            if fate == Fate::Drop { self.done(s, j) }
+            if fate == Fate::Drop { self.done(s, j, None) }
             fate != Fate::Drop
         });
         Ok(o)
@@ -500,21 +575,44 @@ impl Mail {
     /// can't be sent because nobody knows whom they were meant for.
     fn tidy(&self) -> Result<usize> {
         let o = self.outbox()?;
-        for f in o.unfinished.iter().chain(&o.unverified) { remove(f)? }
+        for f in &o.unfinished { remove(f)? }
         // may hold a password
         remove(&self.data.join("email.tmp"))?;
-        let left = self.cancel(&mut self.state.lock().unwrap())?;
+        let left = {
+            let mut s = self.state.lock().unwrap();
+            let mut left = self.cancel(&mut s)?;
+            // their files are still there because of a picture, or can't be removed
+            left.jobs.extend(s.done.values().map(|d| d.job.clone()));
+            left
+        };
+        // What a damaged job was about is only known from its name, so a picture
+        // that it may have been for stays, and the job as long as that is there.
+        let mut kept = vec![];
+        for (file, name) in &o.unverified {
+            let visits = match name.visit { Some(v) => vec![v], None => self.visit_ids()? };
+            let picture = |v| Folder::open(&self.visits(), v).map(|f| f.is_some_and(|f| !f.file(&more_picture(name.at)).is_err_and(|e| e.kind() == ErrorKind::NotFound))).unwrap_or(true);
+            if name.kind == 'c' && visits.into_iter().any(picture) { kept.push(name) } else { remove(file)? }
+        }
+        if left.unreadable.is_some() { return Ok(o.unverified.len()) }
         // pictures whose email was sent or never queued
-        let needed: Vec<_> = left.jobs.iter().map(|j| self.dir(j.visit).join(more_picture(j.at))).collect();
-        for visit in fs::read_dir(self.data.join("visits")).into_iter().flatten().flatten().filter(|_| left.unreadable.is_none()) {
-            let name = visit.file_name().to_string_lossy().into_owned();
-            if !name.parse().is_ok_and(|id: i64| id.to_string() == name && self.is_visit(id)) { continue }
-            for f in fs::read_dir(visit.path()).into_iter().flatten().flatten() {
-                let ours = is_more_picture(&f.file_name().to_string_lossy()) && f.file_type().is_ok_and(|t| t.is_file());
-                if ours && !needed.contains(&f.path()) && let Err(e) = remove(&f.path()) { eprintln!("email: can't remove {}: {e}", f.path().display()) }
+        for id in self.visit_ids()? {
+            let Ok(Some((folder, _))) = Visit::read(&self.visits(), id) else { continue };
+            for name in folder.names()? {
+                let Some(at) = picture_time(&name) else { continue };
+                let needed = left.jobs.iter().any(|j| (j.visit, j.at) == (id, at)) || kept.iter().any(|n| n.at == at && n.visit.is_none_or(|v| v == id));
+                if !needed && let Err(e) = folder.remove(&name, None) { eprintln!("email: can't remove {name} of visit {id}: {e}") }
             }
         }
         Ok(o.unverified.len())
+    }
+
+    fn visit_ids(&self) -> Result<Vec<i64>> {
+        let entries = match fs::read_dir(self.visits()) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+            r => r?,
+        };
+        let names = entries.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect::<Result<Vec<_>>>()?;
+        Ok(names.iter().filter_map(|n| n.parse::<i64>().ok().filter(|id| id.to_string() == *n)).collect())
     }
 
     /// Sends waiting emails for ever.
@@ -530,7 +628,7 @@ impl Mail {
                     let text = e.to_string();
                     if text != logged { eprintln!("email: {text}"); logged = text }
                     // others may come that aren't affected
-                    if e.is::<Stuck>() { Duration::from_secs(60) } else { failures += 1; retry_after(failures) }
+                    if e.is::<Stuck>() { Duration::from_secs(10) } else { failures += 1; retry_after(failures) }
                 }
             };
             // new settings are tried at once, new visits wait for the retry
@@ -552,6 +650,12 @@ impl Mail {
     fn send_next(&self, now: i64) -> Result<bool> {
         let (config, outbox) = {
             let mut s = self.state.lock().unwrap();
+            // a change that got lost in a power cut may have been a cancellation
+            if let Err(e) = self.settle_config(&mut s) {
+                let e = Stuck(format!("the settings can't be saved for good: {e}"));
+                s.status.error = Some(e.to_string());
+                return Err(e.into());
+            }
             let outbox = self.cancel(&mut s).map_err(|e| Stuck(e.to_string()))?;
             (s.config.clone(), outbox)
         };
@@ -559,7 +663,7 @@ impl Mail {
         for job in outbox.jobs.iter().filter(|j| now - j.at >= SNAPSHOT_MS) {
             if now - job.at > GIVE_UP_MS {
                 eprintln!("email: gave up on visit {} after two days", job.visit);
-                self.done(&mut self.state.lock().unwrap(), job);
+                self.done(&mut self.state.lock().unwrap(), job, None);
                 return Ok(true);
             }
             let clip = self.shared.clip(job.visit);
@@ -574,23 +678,23 @@ impl Mail {
                 continue;
             }
             let safe = if let Clip::Early(bytes) = clip { Some(bytes) } else { None };
-            let letter: Letter = match alert(&config, job, &self.dir(job.visit), now - job.at > PICTURE_WAIT_MS, safe) {
-                Ok(Some(m)) => m.into(),
-                Ok(None) => { self.done(&mut self.state.lock().unwrap(), job); return Ok(true) }
+            let (letter, source): (Letter, _) = match alert(&config, job, &self.visits(), now - job.at > PICTURE_WAIT_MS, safe) {
+                Ok(Some((m, source))) => (m.into(), source),
+                Ok(None) => { self.done(&mut self.state.lock().unwrap(), job, None); return Ok(true) }
                 // others needn't wait for this one
                 Err(e) => { problem = Some(e.to_string()); continue }
             };
-            // The settings may change and the visit may be deleted until the
-            // very moment when Gmail gets the message.
+            // The settings, the visit and its files may change until this is
+            // asked, and from then on that waits until the attempt is over.
             let check = || {
                 let s = self.state.lock().unwrap();
-                self.shared.allow(job.visit, |clip| self.fate_with(&s, job, clip) == Fate::Send && self.job_file(job).exists())
+                self.shared.allow(job.visit, |clip| !s.unsynced && self.fate_with(&s, job, clip) == Fate::Send && self.job_file(job).exists() && source.unchanged(&self.visits(), job.visit))
             };
             // a corrected password counts, other recipients don't
             let config = self.state.lock().unwrap().config.clone();
             let result = {
                 let _ended = Ended(&self.shared);
-                (self.send)(&config, &letter, &Turn { check: &check, shared: Some(&self.shared) })
+                (self.send)(&config, &letter, &check)
             };
             let mut s = self.state.lock().unwrap();
             match result {
@@ -603,7 +707,7 @@ impl Mail {
                 }
                 Err(Failure::Later(e)) => { s.status.error = Some(e.clone()); return Err(e.into()) }
             }
-            self.done(&mut s, job);
+            self.done(&mut s, job, source.file.map(|f| f.1));
             return Ok(true);
         }
         let Some(e) = problem else { return Ok(false) };
@@ -613,22 +717,34 @@ impl Mail {
     }
 }
 
-/// Whether a file in the outbox is an interrupted write, or `None` if it isn't
-/// one of ours. Older versions used names without an extension.
-fn queue_file(name: &str) -> Option<bool> {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let (at, rest) = name.split_once('-')?;
-    // newer ones also name the visit
-    let (visit, rest) = rest.split_once('-').map_or((None, rest), |(v, r)| (Some(v), r));
-    let (kind, unfinished) = match rest.split_once('.') {
-        Some((kind, "json")) => (kind, false),
-        Some((kind, "tmp")) => (kind, true),
-        Some(_) => return None,
-        None if visit.is_some() => return None,
-        None if rest.strip_prefix('c').is_some_and(digits) => return digits(at).then_some(false),
-        None => (rest, false),
-    };
-    (digits(at) && visit.is_none_or(digits) && matches!(kind, "a" | "b" | "c")).then_some(unfinished)
+/// Fails if this isn't the visit that the email is about.
+fn belongs(j: &Job, v: &Visit) -> Result<()> {
+    if v.key == j.key && (matches!(j.kind, Kind::More(_)) || v.start == j.at) { return Ok(()) }
+    Err(format!("visit {} isn't the one that an email is about, so that isn't sent", j.visit).into())
+}
+
+/// What the name of a file in the outbox says.
+#[derive(Debug, PartialEq)]
+struct Name { at: i64, visit: Option<i64>, kind: char, /** An interrupted write. */ unfinished: bool }
+
+impl Name {
+    /// `None` if it isn't one of ours. Older versions used names without an extension.
+    fn read(name: &str) -> Option<Self> {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let (at, rest) = name.split_once('-')?;
+        // newer ones also name the visit
+        let (visit, rest) = rest.split_once('-').map_or((None, rest), |(v, r)| (Some(v), r));
+        let (kind, unfinished) = match rest.split_once('.') {
+            Some((kind, "json")) => (kind, false),
+            Some((kind, "tmp")) => (kind, true),
+            Some(_) => return None,
+            None if visit.is_some() => return None,
+            None if rest.strip_prefix('c').is_some_and(digits) => ("c", false),
+            None => (rest, false),
+        };
+        if !digits(at) || !visit.is_none_or(digits) || !matches!(kind, "a" | "b" | "c") { return None }
+        Some(Self { at: at.parse().ok()?, visit: match visit { Some(v) => Some(v.parse().ok()?), None => None }, kind: kind.chars().next()?, unfinished })
+    }
 }
 
 /// For when no other file can be made. An interruption leaves a damaged job,
@@ -649,17 +765,30 @@ fn remove(path: &Path) -> Result<()> {
 
 fn more_picture(at: i64) -> String { format!("more-{at}.jpg") }
 
-/// Also for the name that it has while it is being written.
-fn is_more_picture(name: &str) -> bool {
-    name.strip_prefix("more-").and_then(|n| n.strip_suffix(".jpg").or(n.strip_suffix(".tmp"))).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+/// For which time a picture was made. Also for the name that it has while it is
+/// being written.
+fn picture_time(name: &str) -> Option<i64> {
+    let n = name.strip_prefix("more-")?;
+    n.strip_suffix(".jpg").or(n.strip_suffix(".tmp")).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()
 }
 
-/// The first of these pictures that exists. If one can't be read, that is an
-/// error at first, and later the email has to do without.
-fn picture(paths: &[PathBuf], late: bool) -> Result<Option<Vec<u8>>> {
-    for p in paths {
-        match fs::read(p) {
-            Ok(b) if !b.is_empty() => return Ok(Some(b)),
+/// A file's name and which one it was then.
+type Named = (String, FileId);
+
+/// The first of these pictures that exists, and which one it is. If one can't be
+/// read or isn't the visit's own, that is an error at first, and later the email
+/// has to do without.
+fn picture(folder: &Folder, names: &[String], late: bool) -> Result<Option<(Vec<u8>, Named)>> {
+    for name in names {
+        let read = || -> std::io::Result<_> {
+            let mut f = folder.file(name)?;
+            let id = Stamp::of(&f)?.id;
+            let mut b = vec![];
+            f.read_to_end(&mut b)?;
+            Ok((b, (name.clone(), id)))
+        };
+        match read() {
+            Ok(p) if !p.0.is_empty() => return Ok(Some(p)),
             Err(e) if e.kind() != ErrorKind::NotFound && !late => return Err(e.into()),
             _ => {}
         }
@@ -674,39 +803,42 @@ fn retry_after(failures: u32) -> Duration {
 
 /// `None` if there is nothing to send. `late`: don't wait any longer for a picture.
 /// `safe`: how much of the clip can be relied on, if not all.
-fn alert(config: &Config, job: &Job, dir: &Path, late: bool, safe: Option<u64>) -> Result<Option<Message>> {
+fn alert(config: &Config, job: &Job, visits: &Path, late: bool, safe: Option<u64>) -> Result<Option<(Message, Source)>> {
+    let Some((folder, v)) = Visit::read(visits, job.visit)? else { return Ok(None) };
+    belongs(job, &v)?;
     let zone = jiff::tz::TimeZone::get(&config.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
     let time = jiff::Timestamp::from_millisecond(job.at)?.to_zoned_datetime(zone);
     let day = time.strftime("%A, %B %-d at %-I:%M %p");
     let file = time.strftime("%Y-%m-%d-%H%M%S");
-    let with_picture = |subject: String, text: String, paths: &[PathBuf]| -> Result<_> {
-        Ok(match picture(paths, late)? {
-            Some(jpeg) => (subject, text, Some(Attachment::new(format!("{file}.jpg")).body(jpeg, ContentType::parse("image/jpeg")?))),
-            None => (subject, text + " There is no picture of it.", None),
+    let with_picture = |subject: String, text: String, names: &[String]| -> Result<_> {
+        Ok(match picture(&folder, names, late)? {
+            Some((jpeg, source)) => (subject, text, Some(Attachment::new(format!("{file}.jpg")).body(jpeg, ContentType::parse("image/jpeg")?)), Some(source)),
+            None => (subject, text + " There is no picture of it.", None, None),
         })
     };
-    let (subject, text, attachment) = match job.kind {
+    let (subject, text, attachment, source) = match job.kind {
         Kind::More(people) => with_picture(format!("Another person came in, {people} people now"),
-            format!("Your room camera saw {people} people on {day}."), &[dir.join(more_picture(job.at))])?,
+            format!("Your room camera saw {people} people on {day}."), &[more_picture(job.at)])?,
         // the copy with boxes, if there is one
-        Kind::Arrival => with_picture("Someone is in the room".into(), format!("Your room camera saw someone on {day}."), &["alert.jpg", "snapshot.jpg"].map(|f| dir.join(f)))?,
+        Kind::Arrival => with_picture("Someone is in the room".into(), format!("Your room camera saw someone on {day}."), &["alert.jpg", "snapshot.jpg"].map(String::from))?,
         Kind::Clip => {
-            let clip = match mp4::first_seconds(&dir.join("clip.mp4"), CLIP_SECONDS, safe) {
-                Ok(Some(clip)) => clip,
-                Ok(None) => return Ok(None),
-                // retried for as long as any email; it may be readable again
-                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) => {
+            let clip = match folder.file("clip.mp4") {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
                     eprintln!("email: no clip for visit {}: {e}", job.visit);
                     return Ok(None);
                 }
-                Err(e) => return Err(e),
+                f => f?,
             };
+            let id = Stamp::of(&clip)?.id;
+            // retried for as long as any email if this fails; it may be readable again
+            let Some(clip) = mp4::first_seconds(clip, CLIP_SECONDS, safe)? else { return Ok(None) };
             ("Clip from the room".into(), format!("This clip starts just before someone was seen on {day}. The camera keeps the full recording."),
-                Some(Attachment::new(format!("{file}.mp4")).body(clip, ContentType::parse("video/mp4")?)))
+                Some(Attachment::new(format!("{file}.mp4")).body(clip, ContentType::parse("video/mp4")?)), Some(("clip.mp4".to_string(), id)))
         }
     };
     let to = Config { from: job.from.clone(), to: job.to.clone(), ..Config::default() };
-    Ok(Some(compose(&to, &format!("{subject}, {}", time.strftime("%-I:%M %p")), &text, attachment)?))
+    let message = compose(&to, &format!("{subject}, {}", time.strftime("%-I:%M %p")), &text, attachment)?;
+    Ok(Some((message, Source { folder: folder.id()?, file: source })))
 }
 
 fn compose(config: &Config, subject: &str, text: &str, attachment: Option<SinglePart>) -> Result<Message> {
@@ -726,17 +858,14 @@ fn hello() -> ClientId { ClientId::Domain("localhost".into()) }
 /// Whether Gmail can be reached over TLS. Doesn't log in.
 pub fn check_connection() -> Result<bool> { Ok(SmtpTransport::relay(HOST)?.hello_name(hello()).timeout(Some(TIMEOUT)).build().test_connection()?) }
 
-fn gmail(config: &Config, letter: &Letter, turn: &Turn) -> std::result::Result<bool, Failure> {
+fn gmail(config: &Config, letter: &Letter, turn: Turn) -> std::result::Result<bool, Failure> {
     let send = || {
         let tls = TlsParameters::new(HOST.into())?;
         let mut c = SmtpConnection::connect((HOST, SUBMISSIONS_PORT), Some(TIMEOUT), &hello(), Some(&tls), None)?;
         c.auth(&[Mechanism::Plain, Mechanism::Login], &Credentials::new(config.from.clone(), config.password.clone()))?;
         // connecting can take a while
-        let go = turn.allowed();
-        if go {
-            turn.enter();
-            c.send(&letter.envelope, &letter.text)?;
-        }
+        let go = turn();
+        if go { c.send(&letter.envelope, &letter.text)?; }
         let _ = c.quit();
         Ok(go)
     };
@@ -768,8 +897,8 @@ mod tests {
         let log = sent.clone();
         let m = Mail::with_sender(&data, Box::new(move |_, m, go| match errors.lock().unwrap().pop() {
             Some(e) => Err(e),
-            None if !go.allowed() => Ok(false),
-            None => { go.enter(); log.lock().unwrap().push(String::from_utf8(m.text.clone()).unwrap()); Ok(true) }
+            None if !go() => Ok(false),
+            None => { log.lock().unwrap().push(String::from_utf8(m.text.clone()).unwrap()); Ok(true) }
         })).unwrap();
         (m, sent, data)
     }
@@ -781,6 +910,18 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("snapshot.jpg"), b"jpeg").unwrap();
         fs::write(dir.join("visit.json"), format!(r#"{{"id":{id},"end":null,"people":1,"clip_seconds":null}}"#)).unwrap();
+    }
+    impl Mail { fn dir(&self, visit: i64) -> PathBuf { self.visits().join(visit.to_string()) } }
+    /// As `Store::delete` does it.
+    fn delete_visit(m: &Mail, id: i64) {
+        let gone = m.visits().join(format!("deleted-{id}"));
+        fs::rename(m.dir(id), &gone).unwrap();
+        fs::remove_dir_all(gone).unwrap();
+    }
+    /// Whatever `arrived` or `clip_ready` would say.
+    fn force(m: &Mail, id: i64, at: i64, kind: Kind) {
+        let v = Visit::read(&m.visits(), id).unwrap().unwrap().1;
+        m.queue(&mut m.state.lock().unwrap(), &v, at, kind);
     }
     fn kinds(m: &Mail) -> Vec<Kind> {
         let s = m.state.lock().unwrap();
@@ -828,7 +969,7 @@ mod tests {
         m.clip_ready(T + 15 * 60_000).unwrap();
         assert_eq!(kinds(&m), [Kind::Arrival, Kind::Clip]);
         // that visit was deleted before it could be sent
-        fs::remove_file(m.dir(T + 15 * 60_000).join("visit.json")).unwrap();
+        delete_visit(&m, T + 15 * 60_000);
         assert!(!m.send_next(T + 16 * 60_000).unwrap());
         assert!(kinds(&m).is_empty() && sent.lock().unwrap().len() == 1);
     }
@@ -877,7 +1018,7 @@ mod tests {
     /// Writes a clip of a tenth of a second.
     fn clip(path: &Path) {
         let mut w = mp4::Mp4Writer::new(path, 1280, 720);
-        w.write_chunk(&[mp4::Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 9000 }], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap();
+        w.write_chunk(&[mp4::fake(6, 1, true, 9000)], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap();
         w.finish().unwrap();
     }
     fn files(m: &Mail) -> usize { fs::read_dir(m.data.join("outbox")).unwrap().count() }
@@ -924,7 +1065,7 @@ mod tests {
             three(&m, &data);
             assert!(m.send_next(T + 70_000).is_err());
             // as if interrupted right after the first step
-            if delete { fs::remove_file(m.dir(T).join("visit.json")).unwrap() }
+            if delete { delete_visit(&m, T) }
             else { fs::write(data.join("email.json"), serde_json::to_vec(&Config { to: vec!["bob@example.com".into()], ..config() }).unwrap()).unwrap() }
             let m = Mail::with_sender(&data, m.send).unwrap();
             assert!(!m.send_next(T + 70_000).unwrap());
@@ -986,7 +1127,7 @@ mod tests {
 
     #[test]
     fn cancelling_wins_until_the_message_is_handed_over() {
-        let delete = |m: &Mail| fs::remove_file(m.dir(T).join("visit.json")).unwrap();
+        let delete = |m: &Mail| delete_visit(m, T);
         let elsewhere = |m: &Mail| m.save(Config { to: vec!["bob@example.com".into()], ..config() }).unwrap();
         let off_and_on = |m: &Mail| { m.save(Config { enabled: false, ..config() }).unwrap(); m.save(config()).unwrap() };
         let cancels: [&(dyn Fn(&Mail) + Sync); 3] = [&delete, &elsewhere, &off_and_on];
@@ -1001,7 +1142,7 @@ mod tests {
                     let count = sent.clone();
                     let pause = move || { at_check.lock().unwrap().send(()).unwrap(); resumed.lock().unwrap().recv().unwrap() };
                     let m = Mail::with_sender(&data, Box::new(move |_, _, go| {
-                        if before { pause(); if !go.allowed() { return Ok(false) } } else { assert!(go.allowed()); go.enter(); pause() }
+                        if before { pause(); if !go() { return Ok(false) } } else { assert!(go()); pause() }
                         *count.lock().unwrap() += 1;
                         // this one was on its way, but isn't tried again
                         Err(Failure::Later("offline".into()))
@@ -1009,11 +1150,13 @@ mod tests {
                     m.save(config()).unwrap();
                     three(&m, &data);
                     clip(&m.dir(T).join("clip.mp4"));
-                    for j in m.outbox().unwrap().jobs.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, j)| j) { m.done(&mut m.state.lock().unwrap(), j) }
+                    for j in m.outbox().unwrap().jobs.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, j)| j) { m.done(&mut m.state.lock().unwrap(), j, None) }
                     std::thread::scope(|t| {
                         let worker = t.spawn(|| m.send_next(T + 70_000).is_ok());
                         wait.recv().unwrap();
-                        cancel(&m);
+                        // waits if it comes too late
+                        let canceller = t.spawn(|| cancel(&m));
+                        if before { canceller.join().unwrap() }
                         resume.send(()).unwrap();
                         assert_eq!(worker.join().unwrap(), before);
                     });
@@ -1207,6 +1350,7 @@ mod tests {
             let last = if count == 0 { T + 60_000 + later } else { T + later };
             while m.send_next(last).unwrap() {}
             mode(&m.dir(T), 0o700);
+            assert!(!m.send_next(last).unwrap(), "only now it is certain whose picture that is");
             assert!(sent.lock().unwrap().len() == 1 + count && files(&m) == 0);
         }
         // cancelled or deleted meanwhile
@@ -1218,7 +1362,7 @@ mod tests {
             assert!(m.send_next(T + 70_000).is_err());
             if !delete { for enabled in [false, true] { m.save(Config { enabled, ..config() }).unwrap() } }
             mode(&m.dir(T), 0o700);
-            if delete { fs::remove_file(m.dir(T).join("visit.json")).unwrap() }
+            if delete { delete_visit(&m, T) }
             assert!(!m.send_next(T + 70_000).unwrap() && sent.lock().unwrap().is_empty() && files(&m) == 0);
         }
     }
@@ -1229,8 +1373,24 @@ mod tests {
         m.save(config()).unwrap();
         three(&m, &data);
         clip(&m.dir(T).join("clip.mp4"));
-        // deleted and forgotten, then another one with the same start
+        // another one with the same start, and a picture of its own
         fs::write(m.dir(T).join("visit.json"), format!(r#"{{"id":{T},"key":7}}"#)).unwrap();
+        let picture = m.dir(T).join(more_picture(T + 60_000));
+        fs::write(&picture, b"other").unwrap();
+        let mut m = m;
+        for _ in 0..2 {
+            assert!(m.send_next(T + 70_000).unwrap_err().is::<Stuck>(), "it is reported");
+            m = Mail::with_sender(&data, m.send).unwrap();
+            assert!(files(&m) == 3 && fs::read(&picture).unwrap() == b"other");
+        }
+        // given up, but the picture still isn't a leftover
+        while m.send_next(T + 60_000 + GIVE_UP_MS + 1).unwrap() {}
+        for _ in 0..2 {
+            assert!(files(&m) == 1 && kinds(&m).is_empty() && fs::read(&picture).unwrap() == b"other");
+            m = Mail::with_sender(&data, m.send).unwrap();
+            assert!(!m.send_next(T + 70_000).unwrap() && sent.lock().unwrap().is_empty());
+        }
+        fs::remove_file(&picture).unwrap();
         assert!(!m.send_next(T + 70_000).unwrap() && files(&m) == 0);
         m.more(T, T + 60_000, 2, b"second").unwrap();
         assert!(m.send_next(T + 70_000).unwrap() && sent.lock().unwrap().len() == 1);
@@ -1262,7 +1422,7 @@ mod tests {
         assert!(m.send_next(T + 20_000).unwrap() && !m.send_next(T + 20_000).unwrap() && sent.lock().unwrap().len() == 2);
         // nothing in it can be played
         state(r#"{"end":9,"saving":false}"#);
-        m.queue(&mut m.state.lock().unwrap(), T, T, Kind::Clip).unwrap();
+        force(&m, T, T, Kind::Clip);
         assert!(!m.send_next(T + 20_000).unwrap() && files(&m) == 0);
     }
 
@@ -1274,8 +1434,7 @@ mod tests {
         let (d, c) = (data.clone(), count.clone());
         // everything breaks while Gmail takes the first one
         let send: Send = Box::new(move |_, _, go| {
-            assert!(go.allowed());
-            go.enter();
+            assert!(go());
             *c.lock().unwrap() += 1;
             if *c.lock().unwrap() == 1 { mode(&d.join(format!("outbox/{T}-a.json")), 0o400); mode(&d.join("outbox"), 0o500) }
             Ok(true)
@@ -1349,10 +1508,11 @@ mod tests {
         fs::rename(&dir, data.join("moved")).unwrap();
         std::os::unix::fs::symlink(data.join("moved"), &dir).unwrap();
         m.save(Config { enabled: false, ..config() }).unwrap();
-        assert!(files(&m) == 0 && dir.join(more_picture(T + 60_000)).exists());
+        assert!(files(&m) == 1 && kinds(&m).is_empty() && dir.join(more_picture(T + 60_000)).exists());
         fs::remove_file(&dir).unwrap();
         fs::rename(data.join("moved"), &dir).unwrap();
         assert_eq!(there(&["more-notes.txt", "more-.jpg", "more-x.tmp", "more-7.jpg.bak", "more-8.jpg", "more-9.jpg", &more_picture(T + 60_000)]), 7);
+        assert!(!m.send_next(T + 70_000).unwrap() && files(&m) == 0 && there(&[&more_picture(T + 60_000)]) == 0);
     }
 
     /// A visit from this version, as stored by `Store`.
@@ -1377,12 +1537,13 @@ mod tests {
         let m = Mail::with_sender(&data, m.send).unwrap();
         assert!(kinds(&m).len() == 6 && fs::read_to_string(data.join("last-alert")).unwrap() == T.to_string());
         // deleting one leaves the other's
-        fs::remove_file(m.dir(ids[0]).join("visit.json")).unwrap();
+        delete_visit(&m, ids[0]);
         while m.send_next(T + 70_000).unwrap() {}
-        let sent = sent.lock().unwrap();
-        assert!(sent.len() == 3 && files(&m) == 0 && sent[0].contains("4:19 AM") && sent[0].contains("2026-12-22-041916.jpg"), "{}", sent[0]);
+        {
+            let sent = sent.lock().unwrap();
+            assert!(sent.len() == 3 && files(&m) == 0 && sent[0].contains("4:19 AM") && sent[0].contains("2026-12-22-041916.jpg"), "{}", sent[0]);
+        }
         // the gap and the time after which nothing is sent go by the start, too
-        drop(sent);
         m.save(config()).unwrap();
         new_visit(&data, NEW_IDS + 1, T + 14 * 60_000);
         new_visit(&data, NEW_IDS, T + 15 * 60_000);
@@ -1390,8 +1551,10 @@ mod tests {
         assert!(m.send_next(T + 15 * 60_000 + GIVE_UP_MS + 1).unwrap() && files(&m) == 0);
         // the name and the visit fit, but the visit began at another time
         m.save(Config { gap: 0, ..config() }).unwrap();
-        m.queue(&mut m.state.lock().unwrap(), NEW_IDS, T, Kind::Arrival).unwrap();
-        assert!(!m.send_next(T + 70_000).unwrap() && files(&m) == 0);
+        force(&m, NEW_IDS, T, Kind::Arrival);
+        let count = sent.lock().unwrap().len();
+        assert!(m.send_next(T + 70_000).unwrap_err().is::<Stuck>() && files(&m) == 1 && sent.lock().unwrap().len() == count);
+        assert!(m.send_next(T + GIVE_UP_MS + 1).unwrap() && files(&m) == 0);
     }
 
     #[test]
@@ -1405,37 +1568,44 @@ mod tests {
                 let (go_on, wait) = channel::<()>();
                 let (tell, wait, log) = (Mutex::new(tell), Mutex::new(wait), Arc::new(Mutex::new(vec![])));
                 let (l, shared) = (log.clone(), Arc::<Shared>::default());
+                shared.set_pending(T, false);
                 let m = Mail::with_shared(&data, shared.clone(), Box::new(move |_, _, turn| {
-                    assert!(turn.allowed());
+                    assert!(turn());
                     tell.lock().unwrap().send(()).unwrap();
                     wait.lock().unwrap().recv().unwrap();
                     l.lock().unwrap().push("sending");
-                    turn.enter();
-                    // the network, which nobody has to wait for
+                    // the network
                     wait.lock().unwrap().recv().unwrap();
+                    l.lock().unwrap().push("failed");
                     Err(Failure::Later("offline".into()))
                 })).unwrap();
                 m.save(config()).unwrap();
                 three(&m, &data);
                 clip(&m.dir(T).join("clip.mp4"));
-                for j in m.outbox().unwrap().jobs.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, j)| j) { m.done(&mut m.state.lock().unwrap(), j) }
+                for j in m.outbox().unwrap().jobs.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, j)| j) { m.done(&mut m.state.lock().unwrap(), j, None) }
                 std::thread::scope(|t| {
                     let worker = t.spawn(|| m.send_next(T + 70_000).is_err());
                     allowed.recv().unwrap();
                     let canceller = t.spawn(|| {
                         if delete {
                             // as in `Store::delete`
-                            while shared.remove(T, || fs::remove_file(m.dir(T).join("visit.json")).unwrap()).is_none() { shared.settle() }
+                            while shared.remove(T, || delete_visit(&m, T)).is_none() { shared.settle(Some(T)) }
                         } else { m.save(Config { enabled: false, ..config() }).unwrap() }
                         log.lock().unwrap().push("cancelled");
                     });
                     std::thread::sleep(Duration::from_millis(50));
                     assert!(!canceller.is_finished());
+                    // everything else goes on
+                    m.view();
+                    assert!(shared.remove(T + 1, || ()).is_some());
+                    shared.settle(Some(T + 1));
+                    go_on.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                    assert!(!canceller.is_finished(), "nobody knows how far it got");
                     go_on.send(()).unwrap();
                     canceller.join().unwrap();
-                    assert_eq!(*log.lock().unwrap(), ["sending", "cancelled"]);
-                    go_on.send(()).unwrap();
                     assert!(worker.join().unwrap());
+                    assert_eq!(*log.lock().unwrap(), ["sending", "failed", "cancelled"]);
                 });
                 assert!(!m.send_next(T + 70_000).unwrap() && files(&m) == 0, "not tried again");
             }
@@ -1461,14 +1631,14 @@ mod tests {
         // it gets into doubt while the camera connects to Gmail
         m.shared.set_pending(id, false);
         let shared = m.shared.clone();
-        let m = Mail::with_shared(&data, m.shared, Box::new(move |_, _, turn| { shared.set_pending(id, true); assert!(!turn.allowed()); Ok(false) })).unwrap();
+        let m = Mail::with_shared(&data, m.shared, Box::new(move |_, _, turn| { shared.set_pending(id, true); assert!(!turn()); Ok(false) })).unwrap();
         assert!(!m.send_next(T + 20_000).unwrap() && files(&m) == 1);
         // only the part that is safe, which is less than there is
         let size = fs::metadata(m.dir(id).join("clip.mp4")).unwrap().len();
         fs::OpenOptions::new().append(true).open(m.dir(id).join("clip.mp4")).unwrap().write_all(b"not on the disk yet").unwrap();
         m.shared.set_early(id, Some(size));
         let log = sent.clone();
-        let m = Mail::with_shared(&data, m.shared, Box::new(move |_, l, turn| { assert!(turn.allowed()); turn.enter(); log.lock().unwrap().push(String::from_utf8(l.text.clone()).unwrap()); Ok(true) })).unwrap();
+        let m = Mail::with_shared(&data, m.shared, Box::new(move |_, l, turn| { assert!(turn()); log.lock().unwrap().push(String::from_utf8(l.text.clone()).unwrap()); Ok(true) })).unwrap();
         assert!(m.send_next(T + 20_000).unwrap() && files(&m) == 0 && sent.lock().unwrap()[1].contains("Clip from the room"));
     }
 
@@ -1484,7 +1654,7 @@ mod tests {
         let first = m.outbox();
         assert!(first.is_err());
         let j = Job { visit: T, at: T, kind: Kind::Arrival, from: config().from, to: config().to, permit: 1, key: 0, done: false };
-        m.done(&mut m.state.lock().unwrap(), &j);
+        m.done(&mut m.state.lock().unwrap(), &j, None);
         assert!(!file(T).exists() && m.state.lock().unwrap().done.len() == 1);
         // the directory still can't be listed, so nothing is sent, but this goes on
         assert!(m.send_next(T + 20_000).is_err() && m.state.lock().unwrap().done.len() == 1);
@@ -1505,8 +1675,9 @@ mod tests {
     fn knows_its_own_files() {
         for (name, is) in [("5-a.json", Some(false)), ("5-c.tmp", Some(true)), ("5-b", Some(false)), ("5-c12", Some(false)), ("5-77-a.json", Some(false)), ("5-77-c.tmp", Some(true)), ("5-77-b", None), ("5-x-a.json", None), ("5--a.json", None), ("2026-notes.txt", None), ("2026-notes", None),
             ("5-d.json", None), ("5-a.json.bak", None), ("5-a.txt", None), ("-a.json", None), ("+5-a.json", None), ("5-c12.json", None), ("other.tmp", None), ("5-", None)] {
-            assert_eq!(queue_file(name), is, "{name}");
+            assert_eq!(Name::read(name).map(|n| n.unfinished), is, "{name}");
         }
+        assert_eq!(Name::read("5-77-c.json"), Some(Name { at: 5, visit: Some(77), kind: 'c', unfinished: false }));
     }
 
     #[test]
@@ -1519,5 +1690,140 @@ mod tests {
         assert!(matches!(failure(Some(code("425")), ""), Failure::Later(_)));
         assert!(matches!(failure(None, ""), Failure::Later(_)));
         assert_eq!([1, 2, 5, 6, 99].map(|n| retry_after(n).as_secs() / 60), [1, 2, 16, 30, 30]);
+    }
+
+    #[test]
+    fn uncertain_settings_send_nothing() {
+        use crate::files::{Unsynced, broken};
+        for restart in [false, true] {
+            let (m, sent, data) = mail("mail-test-28", vec![]);
+            m.save(Config { gap: 0, ..config() }).unwrap();
+            three(&m, &data);
+            clip(&m.dir(T).join("clip.mp4"));
+            let bob = || Config { gap: 0, to: vec!["bob@example.com".into()], ..config() };
+            broken::set(&data, true);
+            assert!(m.save(bob()).unwrap_err().is::<Unsynced>());
+            // in effect everywhere, and the old emails are cancelled
+            assert!(m.view()["to"][0] == "bob@example.com" || m.view()["config"]["to"][0] == "bob@example.com");
+            assert!(fs::read_to_string(data.join("email.json")).unwrap().contains("bob@") && kinds(&m).is_empty());
+            // whoever it would go to after a power cut
+            visit(&data, T + 1);
+            m.arrived(T + 1).unwrap();
+            assert!(m.send_next(T + 70_000).is_err() && sent.lock().unwrap().is_empty());
+            // no other change until then
+            assert!(m.save(Config { gap: 0, ..config() }).is_err() && m.state.lock().unwrap().config.to == bob().to);
+            broken::set(&data, false);
+            let m = if restart { Mail::with_sender(&data, m.send).unwrap() } else { m };
+            while m.send_next(T + 70_000).unwrap() {}
+            let sent = sent.lock().unwrap();
+            assert!(sent.len() == 1 && sent[0].contains("bob@") && !sent[0].contains("ann@"));
+        }
+    }
+
+    #[test]
+    fn a_full_or_failing_disk_does_not_lose_alerts() {
+        let (m, sent, data) = mail("mail-test-29", vec![]);
+        m.save(Config { gap: 5, ..config() }).unwrap();
+        visit(&data, T);
+        clip(&m.dir(T).join("clip.mp4"));
+        let outbox = data.join("outbox");
+        let block: Vec<_> = [data.join("last-alert.tmp"), m.dir(T).join("mail.tmp"), outbox.join(format!("{T}-a.tmp")), outbox.join(format!("{T}-b.tmp")), outbox.join(format!("{}-c.tmp", T + 60_000))].into();
+        for b in &block { fs::create_dir(b).unwrap() }
+        assert!(m.arrived(T).unwrap());
+        assert!(m.more(T, T + 60_000, 2, b"second").is_ok());
+        assert!(m.clip_ready(T).is_err());
+        assert!(!m.resume(&[Visit { id: T, start: T, end: Some(T), clip_seconds: Some(0.1), ..Visit::default() }], T));
+        // the gap holds without the file
+        visit(&data, T + 60_000);
+        assert!(!m.arrived(T + 60_000).unwrap());
+        let later = |m: &Mail| if m.state.lock().unwrap().unqueued.1.is_some() { m.state.lock().unwrap().unqueued.1 = Some(Instant::now()) };
+        later(&m);
+        assert!(!m.send_next(T + 70_000).unwrap() && m.state.lock().unwrap().unqueued.0.len() == 2);
+        for b in &block { fs::remove_dir(b).unwrap() }
+        assert!(m.resume(&[Visit { id: T, start: T, end: Some(T), clip_seconds: Some(0.1), ..Visit::default() }], T));
+        later(&m);
+        while m.send_next(T + 70_000).unwrap() { later(&m) }
+        assert_eq!((sent.lock().unwrap().len(), files(&m), kinds(&m).len()), (3, 0, 0));
+        // cancelled while it only was in memory
+        visit(&data, T + 600_000);
+        let b = outbox.join(format!("{}-a.tmp", T + 600_000));
+        fs::create_dir(&b).unwrap();
+        assert!(m.arrived(T + 600_000).unwrap());
+        m.save(Config { enabled: false, ..config() }).unwrap();
+        m.save(config()).unwrap();
+        fs::remove_dir(&b).unwrap();
+        later(&m);
+        assert!(!m.send_next(T + 610_000).unwrap() && sent.lock().unwrap().len() == 3);
+    }
+
+    #[test]
+    fn sends_only_files_that_belong_to_the_visit() {
+        use std::os::unix::fs::symlink;
+        for (kind, name) in [(0, "snapshot.jpg"), (1, "clip.mp4"), (2, &*more_picture(T + 60_000))] {
+            for replace_visit in [false, true] {
+                let (m, sent, data) = mail("mail-test-30", vec![]);
+                m.save(Config { gap: 0, ..config() }).unwrap();
+                three(&m, &data);
+                clip(&m.dir(T).join("clip.mp4"));
+                visit(&data, T + 5);
+                clip(&m.dir(T + 5).join("clip.mp4"));
+                fs::write(m.dir(T + 5).join(more_picture(T + 60_000)), b"private").unwrap();
+                fs::write(m.dir(T + 5).join("snapshot.jpg"), b"private").unwrap();
+                for (_, j) in m.outbox().unwrap().jobs.iter().enumerate().filter(|(i, _)| *i != kind) { m.done(&mut m.state.lock().unwrap(), j, None) }
+                fs::write(m.dir(T).join(name), fs::read(m.dir(T).join(name)).unwrap_or_else(|_| b"second".into())).unwrap();
+                let (own, aside) = if replace_visit { (m.dir(T), data.join("aside")) } else { (m.dir(T).join(name), m.dir(T).join("aside")) };
+                fs::rename(&own, &aside).unwrap();
+                symlink(if replace_visit { m.dir(T + 5) } else { m.dir(T + 5).join(name) }, &own).unwrap();
+                assert!(m.send_next(T + 20_000 + 60_000).is_err() && sent.lock().unwrap().is_empty(), "{name} {replace_visit}");
+                fs::remove_file(&own).unwrap();
+                fs::rename(&aside, &own).unwrap();
+                // replaced while connecting to Gmail
+                let (from, to, asked) = (own.clone(), aside.clone(), Arc::new(Mutex::new(0)));
+                let (n, target) = (asked.clone(), if replace_visit { m.dir(T + 5) } else { m.dir(T + 5).join(name) });
+                let m = Mail::with_sender(&data, Box::new(move |_, _, turn| {
+                    fs::rename(&from, &to).unwrap();
+                    symlink(&target, &from).unwrap();
+                    *n.lock().unwrap() += 1;
+                    assert!(!turn(), "not what was read");
+                    Ok(false)
+                })).unwrap();
+                let _ = m.send_next(T + 80_000);
+                assert!(*asked.lock().unwrap() == 1 && files(&m) == 1);
+                fs::remove_file(&own).unwrap();
+                fs::rename(&aside, &own).unwrap();
+                let log = sent.clone();
+                let m = Mail::with_sender(&data, Box::new(move |_, l, turn| { assert!(turn()); log.lock().unwrap().push(String::from_utf8(l.text.clone()).unwrap()); Ok(true) })).unwrap();
+                assert!(m.send_next(T + 80_000).unwrap() && sent.lock().unwrap().len() == 1 && files(&m) == 0);
+            }
+        }
+    }
+
+    /// Only the password changes, which cancels nothing.
+    #[test]
+    fn nothing_is_handed_over_with_uncertain_settings() {
+        let (_, sent, data) = mail("mail-test-31", vec![]);
+        let (at_check, wait) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let (at_check, resumed, log) = (Mutex::new(at_check), Mutex::new(resumed), sent.clone());
+        let m = Mail::with_sender(&data, Box::new(move |_, l, go| {
+            at_check.lock().unwrap().send(()).unwrap();
+            let _ = resumed.lock().unwrap().recv();
+            if go() { log.lock().unwrap().push(String::from_utf8(l.text.clone()).unwrap()); Ok(true) } else { Ok(false) }
+        })).unwrap();
+        m.save(config()).unwrap();
+        visit(&data, T);
+        m.arrived(T).unwrap();
+        crate::files::broken::set(&data, true);
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| m.send_next(T + 9000));
+            wait.recv().unwrap();
+            assert!(m.save(Config { password: "corrected".into(), ..config() }).is_err());
+            resume.send(()).unwrap();
+            let _ = worker.join().unwrap();
+        });
+        assert!(sent.lock().unwrap().is_empty() && files(&m) == 1);
+        crate::files::broken::set(&data, false);
+        drop(resume);
+        assert!(m.send_next(T + 9000).unwrap() && sent.lock().unwrap().len() == 1 && files(&m) == 0);
     }
 }

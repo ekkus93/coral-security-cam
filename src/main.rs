@@ -5,7 +5,7 @@
 //!   coral-security-cam check-gmail     (whether Gmail can be reached; sends nothing)
 //!   coral-security-cam run --data DIR --tflite LIB --model FILE [--listen 0.0.0.0:8443] [--camera /dev/video1]
 
-use coral_security_cam::{Result, mail, pipeline::{self, App}, web};
+use coral_security_cam::{Result, files::Unsynced, mail, pipeline::{self, App}, web};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -46,17 +46,17 @@ fn start() -> Result<()> {
             let mut p = String::new();
             io::stdin().read_line(&mut p)?;
             let hash = web::hash_password(p.trim_end_matches(['\r', '\n']))?;
-            web::update_users(&data, |users| { users.insert(user, hash); Ok(true) })?;
+            in_effect(web::update_users(&data, |users| { users.insert(user, hash); Ok(true) }))?;
             println!("saved; if the camera is running, restart it to end older logins");
             Ok(())
         }
         "remove-user" => {
             let user = need("--user")?;
-            web::update_users(&data, |users| {
+            in_effect(web::update_users(&data, |users| {
                 users.remove(&user).ok_or("no such user")?;
                 if users.is_empty() { return Err("that is the only login; add another one before removing it".into()) }
                 Ok(true)
-            })?;
+            }))?;
             println!("removed; if the camera is running, restart it to end older logins");
             Ok(())
         }
@@ -71,6 +71,15 @@ fn start() -> Result<()> {
             run(data, need("--tflite")?, need("--model")?, listen, camera)
         }
         _ => Err(format!("unknown command {command}").into()),
+    }
+}
+
+/// A change that may not survive a power cut is still one, so the service has to
+/// be restarted for it like for any other.
+fn in_effect(r: Result<bool>) -> Result<()> {
+    match r {
+        Err(e) if e.is::<Unsynced>() => { eprintln!("warning: {e}. Run this again to make sure."); Ok(()) }
+        r => r.map(|_| ()),
     }
 }
 

@@ -3,7 +3,8 @@
 
 use crate::Result;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// Ticks per second of all sample times.
@@ -54,6 +55,47 @@ pub fn sample_from_annex_b(stream: &[u8], duration: u32, sets: &mut Option<(Vec<
     }
     if let (Some(s), Some(p)) = (sps, pps) { *sets = Some((s, p)) }
     Sample { data, key, duration }
+}
+
+/// NAL units of one picture. A later slice of the same picture is fine, but not
+/// the start of another one, so this finds wrong sample sizes.
+#[derive(Default)]
+struct Picture { slices: usize }
+
+impl Picture {
+    /// Takes the first two bytes of a NAL unit. False if it doesn't belong there.
+    fn takes(&mut self, first: [u8; 2], key: bool) -> bool {
+        match first[0] {
+            // the first bit after the type is set in a picture's first slice only
+            b if b & 0x80 == 0 && b & 0x1f == if key { 5 } else { 1 } => {
+                self.slices += 1;
+                (first[1] & 0x80 != 0) == (self.slices == 1)
+            }
+            // extra information and delimiters, before the slices
+            b => b & 0x80 == 0 && matches!(b & 0x1f, 6 | 9) && self.slices == 0,
+        }
+    }
+}
+
+/// The longest that one picture can be shown, far more than the camera ever does.
+const LONGEST: u32 = 60 * TIMESCALE as u32;
+
+/// Whether the table of a chunk makes sense: duration, bytes and key frame.
+fn table_ok(samples: &[(u32, u32, bool)]) -> bool {
+    samples.first().is_some_and(|s| s.2) && samples.iter().all(|&(duration, size, _)| (1..=LONGEST).contains(&duration) && size >= 6)
+}
+
+/// Whether a picture is built as the table says. The same check as for clips
+/// that are read, so that none is written that couldn't be.
+fn picture_ok(s: &Sample) -> bool {
+    let (mut p, mut rest) = (Picture::default(), &s.data[..]);
+    while !rest.is_empty() {
+        let Some((n, after)) = rest.split_first_chunk::<4>() else { return false };
+        let n = u32::from_be_bytes(*n) as usize;
+        if n < 2 || n > after.len() || after[n - 1] == 0 || !p.takes([after[0], after[1]], s.key) { return false }
+        rest = &after[n..];
+    }
+    p.slices > 0
 }
 
 fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
@@ -127,6 +169,7 @@ impl Mp4Writer {
             return Err("chunk doesn't start with a key frame".into());
         }
         let run: Vec<_> = samples.iter().map(|s| (s.duration, s.data.len() as u32, s.key)).collect();
+        if !table_ok(&run) || !samples.iter().all(picture_ok) { return Err("the encoder sent a picture that can't be stored".into()) }
         bytes.extend(moof(self.sequence + 1, self.time, &run));
         bytes.extend(words(&[samples.iter().map(|s| s.data.len()).sum::<usize>() as u32 + 8]));
         bytes.extend(b"mdat");
@@ -201,8 +244,11 @@ impl Mp4Writer {
 
     /// The start of the file, and where the total length goes.
     fn header(&self, (sps, pps): &(Vec<u8>, Vec<u8>)) -> Result<(Vec<u8>, u64)> {
-        if sps.len() < 4 { return Err("bad SPS".into()) }
         let (w, h) = self.size;
+        // type 7 and 8, which matter to players; 0 at the end isn't part of either
+        let set = |s: &[u8], kind, least| (least..=256).contains(&s.len()) && s[0] & 0x9f == kind && s[0] & 0x60 != 0 && s[s.len() - 1] != 0;
+        if !set(sps, 7, 4) || !set(pps, 8, 2) { return Err("bad H.264 parameters".into()) }
+        if !(16..=8192).contains(&w) || !(16..=8192).contains(&h) { return Err("bad picture size".into()) }
         let ftyp = boxed(b"ftyp", &[b"iso5", &words(&[ORIGINAL]), b"iso5iso6mp41"]);
         let avcc = boxed(b"avcC", &[&[1, sps[1], sps[2], sps[3], 0xff, 0xe1], &(sps.len() as u16).to_be_bytes(), sps,
             &[1], &(pps.len() as u16).to_be_bytes(), pps]);
@@ -239,9 +285,18 @@ const VERSION: usize = 12;
 /// The most that a header or a moof can take up.
 const HEAD_MAX: u64 = 1 << 20;
 
+/// How well to look at a clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Look {
+    /// Only at the headers.
+    Quick,
+    /// Also at the start of every picture. Before anything is shown, sent or replaced.
+    Full,
+}
+
 /// Goes through a clip chunk by chunk. Our clips are all built the same way, so
 /// each header is compared with the one that would have been written.
-struct Reader { file: File, len: u64, at: u64, ticks: u64, duration_at: u64, noted: u32, copied: bool }
+struct Reader { file: File, len: u64, at: u64, ticks: u64, sequence: u32, look: Look, duration_at: u64, noted: u32, copied: bool }
 
 #[derive(Debug, PartialEq)]
 enum Next {
@@ -253,12 +308,20 @@ enum Next {
     Damaged,
 }
 
+/// What the pictures of a chunk look like.
+#[derive(PartialEq)]
+enum Pictures {
+    Whole,
+    /// Right up to the end of the file, or up to nothing but zeros.
+    Cut,
+    Wrong,
+}
+
 impl Reader {
     /// `None` if the file doesn't start like one of our clips.
-    fn open(path: &Path) -> Result<Option<Self>> {
-        let file = File::open(path)?;
+    fn open(file: File, look: Look) -> Result<Option<Self>> {
         let len = file.metadata()?.len();
-        let mut r = Self { file, len, at: 0, ticks: 0, duration_at: 0, noted: 0, copied: false };
+        let mut r = Self { file, len, at: 0, ticks: 0, sequence: 0, look, duration_at: 0, noted: 0, copied: false };
         let head = r.read(0, 36)?;
         if head.len() < 36 { return Ok(None) }
         let size = 28 + u64::from(word(&head[28..]));
@@ -274,11 +337,26 @@ impl Reader {
     }
 
     /// Fewer bytes than `n` at the end of the file.
-    fn read(&mut self, at: u64, n: u64) -> Result<Vec<u8>> {
-        self.file.seek(SeekFrom::Start(at))?;
-        let mut b = vec![];
-        (&mut self.file).take(n).read_to_end(&mut b)?;
+    fn read(&self, at: u64, n: u64) -> Result<Vec<u8>> {
+        let mut b = vec![0; n.min(self.len.saturating_sub(at)) as usize];
+        let n = self.fill(at, &mut b)?;
+        b.truncate(n);
         Ok(b)
+    }
+
+    /// Returns how many bytes there are.
+    fn fill(&self, at: u64, b: &mut [u8]) -> Result<usize> {
+        let most = self.len.saturating_sub(at).min(b.len() as u64) as usize;
+        let mut done = 0;
+        while done < most {
+            match self.file.read_at(&mut b[done..most], at + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(done)
     }
 
     fn next(&mut self) -> Result<Next> {
@@ -293,25 +371,77 @@ impl Reader {
             head.resize(size as usize + 8, 0);
             let samples: Vec<_> = head[MOOF..size as usize].as_chunks::<12>().0.iter().map(|s| (word(s), word(&s[4..]), word(&s[8..]) == KEY)).collect();
             let bytes = samples.iter().map(|s| u64::from(s.1)).sum::<u64>() + 8;
-            let mut expected = moof(word(&head[SEQUENCE..]), self.ticks, &samples);
+            let sequence = word(&head[SEQUENCE..]);
+            let mut expected = moof(sequence, self.ticks, &samples);
             // a sum that doesn't fit is found to be wrong below
             expected.extend(words(&[u32::try_from(bytes).unwrap_or(0)]));
             expected.extend(b"mdat");
-            if head == expected && size + bytes <= left {
-                self.ticks += samples.iter().map(|s| u64::from(s.0)).sum::<u64>();
-                self.at += size + bytes;
-                return Ok(Next::Chunk);
+            if head == expected {
+                if sequence <= self.sequence || !table_ok(&samples) { return Ok(Next::Damaged) }
+                let whole = size + bytes <= left;
+                let start = self.at + size + 8;
+                // A wrong length can hide what follows. So a chunk that seems
+                // to go beyond the end is always looked at closely.
+                match if whole && self.look == Look::Quick { Pictures::Whole } else { self.pictures(start, &samples)? } {
+                    Pictures::Whole if whole => {
+                        self.ticks += samples.iter().map(|s| u64::from(s.0)).sum::<u64>();
+                        self.at += size + bytes;
+                        self.sequence = sequence;
+                        return Ok(Next::Chunk);
+                    }
+                    Pictures::Cut if !self.chunk_after(start)? => return Ok(Next::Unfinished),
+                    _ => return Ok(Next::Damaged),
+                }
             }
             // a power cut can leave zeros for what wasn't written
             let written = head[..there].iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
             let rest = if written == head.len() { true } else { self.only_zeros(self.at + written as u64)? };
-            return Ok(if head[..written] == expected[..written] && rest { Next::Unfinished } else { Next::Damaged });
+            // only its end is missing, so this can't be the whole header
+            return Ok(if written < head.len() && head[..written] == expected[..written] && rest { Next::Unfinished } else { Next::Damaged });
         }
         // not even the size was written completely
         Ok(if self.only_zeros(self.at + 4)? && size < HEAD_MAX { Next::Unfinished } else { Next::Damaged })
     }
 
-    fn only_zeros(&mut self, mut at: u64) -> Result<bool> {
+    /// Goes through the pictures of a chunk by their own lengths, which have to
+    /// agree with the sizes in its header.
+    fn pictures(&self, start: u64, samples: &[(u32, u32, bool)]) -> Result<Pictures> {
+        let wrong = |at| Ok(if self.only_zeros(at)? { Pictures::Cut } else { Pictures::Wrong });
+        let mut at = start;
+        for &(_, size, key) in samples {
+            let (end, mut picture) = (at + u64::from(size), Picture::default());
+            while at < end {
+                let mut b = [0; 6];
+                let there = self.fill(at, &mut b)?;
+                // it ends with a complete picture, so its size is what is wrong
+                if there == 0 && picture.slices > 0 { return Ok(Pictures::Wrong) }
+                if there < b.len() { return if at + 6 <= end { Ok(Pictures::Cut) } else { wrong(at) } }
+                let n = u64::from(word(&b));
+                if n < 2 || at + 4 + n > end || !picture.takes([b[4], b[5]], key) { return wrong(at) }
+                at += 4 + n;
+                if at > self.len { return Ok(Pictures::Cut) }
+            }
+            if picture.slices == 0 { return Ok(Pictures::Wrong) }
+        }
+        // the end of the last one may not have been written; it is never 0
+        let mut last = [0];
+        self.fill(at - 1, &mut last)?;
+        if last[0] == 0 { wrong(at - 1) } else { Ok(Pictures::Whole) }
+    }
+
+    /// Whether the start of another chunk follows somewhere. These bytes can't
+    /// be part of a picture, where three zeros in a row are never stored.
+    fn chunk_after(&self, mut at: u64) -> Result<bool> {
+        const START: &[u8; 16] = b"moof\0\0\0\x10mfhd\0\0\0\0";
+        loop {
+            let b = self.read(at, 1 << 16)?;
+            if b.windows(START.len()).any(|w| w == START) { return Ok(true) }
+            if b.len() < 1 << 16 { return Ok(false) }
+            at += (b.len() - START.len()) as u64;
+        }
+    }
+
+    fn only_zeros(&self, mut at: u64) -> Result<bool> {
         loop {
             let b = self.read(at, 1 << 16)?;
             if b.is_empty() { return Ok(true) }
@@ -336,10 +466,11 @@ fn rebuilt(head: &[u8]) -> Option<(Vec<u8>, u64)> {
 /// The start of a clip as a complete file: whole chunks until `limit` seconds
 /// are reached. Works while the clip is still being written; `safe` is how much
 /// of it can be relied on then.
-pub fn first_seconds(path: &Path, limit: f64, safe: Option<u64>) -> Result<Option<Vec<u8>>> {
-    let Some(mut r) = Reader::open(path)? else {
+pub fn first_seconds(file: File, limit: f64, safe: Option<u64>) -> Result<Option<Vec<u8>>> {
+    let len = file.metadata()?.len();
+    let Some(mut r) = Reader::open(file, Look::Full)? else {
         // nothing in it yet
-        if std::fs::metadata(path)?.len() < 36 { return Ok(None) }
+        if len < 36 { return Ok(None) }
         return Err("damaged clip".into());
     };
     r.len = r.len.min(safe.unwrap_or(u64::MAX));
@@ -377,10 +508,10 @@ pub struct Found {
 }
 
 /// Looks through a clip without changing it. `None` if there is no complete
-/// chunk, the file isn't built like ours, or it is damaged with more video
-/// behind that.
-pub fn inspect(path: &Path) -> Result<Option<Found>> {
-    let Some(mut r) = Reader::open(path)? else { return Ok(None) };
+/// chunk, the file isn't built like ours, or it is damaged in any other way
+/// than a missing end.
+pub fn inspect(file: File, look: Look) -> Result<Option<Found>> {
+    let Some(mut r) = Reader::open(file, look)? else { return Ok(None) };
     loop {
         match r.next()? {
             Next::Chunk => {}
@@ -393,50 +524,50 @@ pub fn inspect(path: &Path) -> Result<Option<Found>> {
     Ok(Some(Found { seconds: r.ticks as f64 / TIMESCALE as f64, size: r.at, complete: r.at == r.len && r.noted == ms, copied: r.copied, duration_at: r.duration_at, ms }))
 }
 
-/// Whether `copy` made this file; false if there is none.
-pub fn is_copy(path: &Path) -> std::io::Result<bool> {
-    let mut head = [0; VERSION + 4];
-    match File::open(path).and_then(|mut f| f.read_exact(&mut head)) {
-        Ok(()) => Ok(word(&head[VERSION..]) == COPIED),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof) => Ok(false),
+/// Whether `copy` made this file.
+pub fn is_copy(file: &File) -> std::io::Result<bool> {
+    let mut version = [0; 4];
+    match file.read_exact_at(&mut version, VERSION as u64) {
+        Ok(()) => Ok(word(&version) == COPIED),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(false),
         Err(e) => Err(e),
     }
 }
-
-/// Makes sure that new names in a directory survive a power cut.
-pub fn sync_dir(dir: &Path) -> std::io::Result<()> { File::open(dir)?.sync_all() }
 
 /// Completes a clip: writes what was found in it, without an unfinished end and
 /// with its length, to a new file that replaces it. Also for data that may not
 /// have reached the disk although it can still be read. On failure the clip
 /// stays as it was; also returns the bytes that were written all the same.
-pub fn copy(path: &Path, found: &Found) -> std::result::Result<(), (u64, crate::Error)> {
+/// `file` is the clip that was looked at. `progress` gets the bytes of each write.
+pub fn copy(path: &Path, file: &File, found: &Found, mut progress: impl FnMut(u64)) -> std::result::Result<(), (u64, crate::Error)> {
     let tmp = path.with_extension("tmp");
     let mut written = 0;
     let mut run = || -> Result<()> {
-        let (mut from, mut to) = (File::open(path)?.take(found.size), File::create(&tmp)?);
+        let mut to = File::create_new(&tmp)?;
         let mut buffer = vec![0; 1 << 16];
-        let mut left = found.size;
-        while left > 0 {
-            let n = buffer.len().min(left as usize);
-            from.read_exact(&mut buffer[..n])?;
-            if left == found.size {
-                let at = found.duration_at as usize;
-                if at + 4 > n { return Err("damaged clip".into()) }
+        let mut at = 0;
+        while at < found.size {
+            let n = buffer.len().min((found.size - at) as usize);
+            file.read_exact_at(&mut buffer[..n], at)?;
+            if at == 0 {
+                let d = found.duration_at as usize;
+                if d + 4 > n { return Err("damaged clip".into()) }
                 buffer[VERSION..VERSION + 4].copy_from_slice(&COPIED.to_be_bytes());
-                buffer[at..at + 4].copy_from_slice(&found.ms.to_be_bytes());
+                buffer[d..d + 4].copy_from_slice(&found.ms.to_be_bytes());
             }
-            left -= n as u64;
+            at += n as u64;
             let mut done = 0;
             while done < n {
                 match to.write(&buffer[done..n]) {
                     Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
-                    Ok(m) => { done += m; written += m as u64 }
+                    Ok(m) => { done += m; written += m as u64; progress(m as u64) }
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) => return Err(e.into()),
                 }
             }
         }
+        #[cfg(test)]
+        if crate::files::broken::is(&tmp) { return Err("sync failed".into()) }
         to.sync_all()?;
         Ok(std::fs::rename(&tmp, path)?)
     };
@@ -445,16 +576,26 @@ pub fn copy(path: &Path, found: &Found) -> std::result::Result<(), (u64, crate::
     r.map_err(|e| (written, e))
 }
 
+/// A made-up picture of this size that the checks accept.
+#[cfg(test)]
+pub fn fake(size: usize, mark: u8, key: bool, duration: u32) -> Sample {
+    let mut data = vec![mark.max(1); size];
+    data[..4].copy_from_slice(&(size as u32 - 4).to_be_bytes());
+    data[4..6].copy_from_slice(&[if key { 0x65 } else { 0x41 }, 0x88]);
+    Sample { data, key, duration }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Completes a clip as the store does, but without asking for room.
     fn repair(path: &Path) -> Result<Option<f64>> {
-        let Some(f) = inspect(path)? else { return Ok(None) };
+        let file = File::open(path)?;
+        let Some(f) = inspect(file.try_clone()?, Look::Full)? else { return Ok(None) };
         if !f.complete {
-            copy(path, &f).map_err(|e| e.1)?;
-            assert_eq!(inspect(path)?, Some(Found { complete: true, copied: true, seconds: f.seconds, size: f.size, duration_at: f.duration_at, ms: f.ms }));
+            copy(path, &file, &f, |_| ()).map_err(|e| e.1)?;
+            assert_eq!(inspect(File::open(path)?, Look::Full)?, Some(Found { complete: true, copied: true, seconds: f.seconds, size: f.size, duration_at: f.duration_at, ms: f.ms }));
         }
         Ok(Some(f.seconds))
     }
@@ -481,11 +622,11 @@ mod tests {
         let path = crate::test_dir().join(format!("mp4-test-{}.mp4", std::process::id()));
         let mut w = Mp4Writer::new(&path, 1280, 720);
         let sets = (vec![0x67, 66, 0, 31], vec![0x68, 1]);
-        let sample = |key| Sample { data: vec![0, 0, 0, 1, 9], key, duration: 6000 };
+        let sample = |key| fake(6, 1, key, 6000);
         w.write_chunk(&[sample(true), sample(false)], &sets).unwrap();
         assert!(w.write_chunk(&[sample(false)], &sets).is_err());
         let part = w.prepare(&[sample(true)], &sets).unwrap();
-        assert_eq!(part.size(), 8 + 16 + 8 + 16 + 20 + 20 + 12 + 8 + 5, "all boxes and one picture");
+        assert_eq!(part.size(), 8 + 16 + 8 + 16 + 20 + 20 + 12 + 8 + 6, "all boxes and one picture");
         let next = part.bytes;
         assert!((w.finish().unwrap() - 0.1333).abs() < 0.001);
         let file = std::fs::read(&path).unwrap();
@@ -513,7 +654,7 @@ mod tests {
     fn only_repairs_what_it_understands() {
         let path = crate::test_dir().join("mp4-shape-test.mp4");
         let mut w = Mp4Writer::new(&path, 1280, 720);
-        for _ in 0..3 { w.write_chunk(&[Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 90_000 }], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap() }
+        for _ in 0..3 { w.write_chunk(&[fake(6, 1, true, 90_000)], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap() }
         w.finish().unwrap();
         let good = std::fs::read(&path).unwrap();
         let mut boxes = vec![];
@@ -546,7 +687,7 @@ mod tests {
             match repair(&path).unwrap() {
                 None => {
                     assert!(std::fs::read(&path).unwrap() == b, "{at} was changed");
-                    if at >= boxes[2] || !(duration..duration + 4).contains(&at) { assert!(first_seconds(&path, 30.0, None).is_err(), "{at} would be sent") }
+                    if at >= boxes[2] || !(duration..duration + 4).contains(&at) { assert!(first_seconds(File::open(&path).unwrap(), 30.0, None).is_err(), "{at} would be sent") }
                 }
                 Some(s) => { assert!(s == 3.0 || boxes[2] <= at, "{at}: {s}"); assert_eq!(std::fs::metadata(&path).unwrap().len(), good.len() as u64, "{at} cost video"); harmless.push(at) }
             }
@@ -565,7 +706,7 @@ mod tests {
             b[from..to].fill(0);
             std::fs::write(&path, &b).unwrap();
             for _ in 0..2 { assert_eq!(repair(&path).unwrap(), None, "{from} {to}"); }
-            assert!(std::fs::read(&path).unwrap() == b && first_seconds(&path, 30.0, None).is_err());
+            assert!(std::fs::read(&path).unwrap() == b && first_seconds(File::open(&path).unwrap(), 30.0, None).is_err());
         }
         // cut anywhere in the last chunk, also with zeros instead of the rest
         for len in boxes[6]..good.len() { for zeros in [0, 1, 4096] {
@@ -584,7 +725,7 @@ mod tests {
         for (len, seconds) in [(boxes[7] + 9, 2.0), (boxes[6] + 3, 2.0), (boxes[5] + 8, 1.0), (good.len() - 1, 2.0)] {
             std::fs::write(&path, &good[..len]).unwrap();
             assert_eq!(repair(&path).unwrap(), Some(seconds));
-            assert_eq!(first_seconds(&path, 30.0, None).unwrap().unwrap(), std::fs::read(&path).unwrap());
+            assert_eq!(first_seconds(File::open(&path).unwrap(), 30.0, None).unwrap().unwrap(), std::fs::read(&path).unwrap());
         }
     }
 
@@ -593,37 +734,45 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let path = crate::test_dir().join("mp4-copy-test.mp4");
         let mut w = Mp4Writer::new(&path, 1280, 720);
-        for _ in 0..3 { w.write_chunk(&[Sample { data: vec![7; 70_000], key: true, duration: 90_000 }], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap() }
+        for _ in 0..3 { w.write_chunk(&[fake(70_000, 7, true, 90_000)], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap() }
         w.finish().unwrap();
         let data = std::fs::read(&path).unwrap();
-        let found = inspect(&path).unwrap().unwrap();
-        assert!(found.complete && !found.copied && found.size == data.len() as u64 && !is_copy(&path).unwrap());
+        let file = || File::open(&path).unwrap();
+        let found = inspect(file(), Look::Full).unwrap().unwrap();
+        assert!(found.complete && !found.copied && found.size == data.len() as u64 && !is_copy(&file()).unwrap());
         let first = std::fs::metadata(&path).unwrap().ino();
-        copy(&path, &found).unwrap();
-        assert!(plain(&path) == data && std::fs::metadata(&path).unwrap().ino() != first && is_copy(&path).unwrap());
+        copy(&path, &file(), &found, |_| ()).unwrap();
+        assert!(plain(&path) == data && std::fs::metadata(&path).unwrap().ino() != first && is_copy(&file()).unwrap());
         // a full disk, a clip that became shorter, and a name that is taken
         std::fs::write(&path, &data).unwrap();
         let tmp = path.with_extension("tmp");
         std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
-        assert_eq!(copy(&path, &found).unwrap_err().0, 0);
+        assert_eq!(copy(&path, &file(), &found, |_| ()).unwrap_err().0, 0, "never through a link");
         std::fs::remove_file(&tmp).unwrap();
+        // the file that was looked at, whatever has its name now
+        let looked_at = file();
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        copy(&path, &looked_at, &found, |_| ()).unwrap();
+        assert!(plain(&path) == data);
+        std::fs::write(&path, &data).unwrap();
         std::fs::write(&path, &data[..100_000]).unwrap();
-        assert_eq!(copy(&path, &found).unwrap_err().0, 65536);
+        assert_eq!(copy(&path, &file(), &found, |_| ()).unwrap_err().0, 65536);
         assert_eq!(std::fs::metadata(&tmp).unwrap().len(), 65536, "tells what was written");
         std::fs::remove_file(&tmp).unwrap();
         assert!(std::fs::read(&path).unwrap() == data[..100_000]);
         std::fs::create_dir(&tmp).unwrap();
-        assert_eq!(copy(&path, &found).unwrap_err().0, 0);
+        assert_eq!(copy(&path, &file(), &found, |_| ()).unwrap_err().0, 0);
         std::fs::remove_dir(&tmp).unwrap();
         // only what is known to be safe goes into an email
         std::fs::write(&path, &data).unwrap();
-        assert_eq!(first_seconds(&path, 30.0, Some(found.size - 1)).unwrap().unwrap().len() as u64, found.size - 70_108);
+        assert_eq!(first_seconds(File::open(&path).unwrap(), 30.0, Some(found.size - 1)).unwrap().unwrap().len() as u64, found.size - 70_108);
     }
 
     #[test]
     fn a_failed_sync_is_not_forgotten() {
         let mut w = Mp4Writer::new(&crate::test_dir().join("mp4-sync-test.mp4"), 1280, 720);
-        w.write_chunk(&[Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 6000 }], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap();
+        w.write_chunk(&[fake(6, 1, true, 6000)], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap();
         w.sync().unwrap();
         w.fail_sync();
         for _ in 0..2 { assert!(w.sync().is_err(), "the system would call it a success now") }
@@ -634,7 +783,7 @@ mod tests {
     fn a_failed_write_leaves_the_clip_as_it_was() {
         let path = crate::test_dir().join("mp4-full-test.mp4");
         let sets = (vec![0x67, 66, 0, 31], vec![0x68, 1]);
-        let sample = Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 6000 };
+        let sample = fake(6, 1, true, 6000);
         let mut w = Mp4Writer::new(&path, 1280, 720);
         w.write_chunk(std::slice::from_ref(&sample), &sets).unwrap();
         // /dev/full fails like a full disk
@@ -648,5 +797,100 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(Mp4Writer::new(&path, 1280, 720).finish().unwrap(), 0.0);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_wrong_length_does_not_hide_later_video() {
+        let path = crate::test_dir().join("mp4-hidden-test.mp4");
+        let sets = (vec![0x67, 66, 0, 31], vec![0x68, 1]);
+        let mut w = Mp4Writer::new(&path, 1280, 720);
+        for _ in 0..4 { w.write_chunk(&[fake(5000, 7, true, 45_000), fake(3000, 7, false, 45_000)], &sets).unwrap() }
+        w.finish().unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let moofs: Vec<usize> = good.windows(4).enumerate().filter(|(_, w)| w == b"moof").map(|(i, _)| i - 4).collect();
+        let mdat = |i: usize| moofs[i] + MOOF + 2 * 12;
+        let add = |b: &mut Vec<u8>, at: usize, n: u32| { let v = word(&b[at..]) + n; b[at..at + 4].copy_from_slice(&v.to_be_bytes()) };
+        let untouched = |b: &[u8], what: &str| {
+            std::fs::write(&path, b).unwrap();
+            for look in [Look::Quick, Look::Full] { for _ in 0..2 { assert_eq!(inspect(File::open(&path).unwrap(), look).unwrap(), None, "{what}") } }
+            assert!(repair(&path).unwrap().is_none() && std::fs::read(&path).unwrap() == b, "{what}");
+            assert!(first_seconds(File::open(&path).unwrap(), 30.0, None).is_err(), "{what}");
+        };
+        // each sample in turn, the box around them, and even the picture's own length
+        for (i, moof) in moofs.iter().enumerate() { for sample in 0..2 { for own in [false, true] {
+            let mut b = good.clone();
+            add(&mut b, moof + MOOF + sample * 12 + 4, 2_000_000);
+            add(&mut b, mdat(i), 2_000_000);
+            if own { add(&mut b, mdat(i) + 8 + sample * 5000, 2_000_000) }
+            // the last one looks just like a clip that was cut off when all three lengths agree
+            if own && i == 3 { continue }
+            untouched(&b, &format!("{i} {sample} {own}"));
+        } } }
+        for size in [0, HEAD_MAX as u32 + 12, 5000] {
+            let mut b = good.clone();
+            b[moofs[1]..moofs[1] + 4].copy_from_slice(&size.to_be_bytes());
+            untouched(&b, &format!("moof of {size}"));
+        }
+        // really cut off, anywhere in the pictures of the last chunk
+        for len in (mdat(3) + 8..good.len()).step_by(97) {
+            std::fs::write(&path, &good[..len]).unwrap();
+            assert_eq!(repair(&path).unwrap(), Some(3.0), "{len}");
+            assert!(std::fs::read(&path).unwrap()[moofs[0]..] == good[moofs[0]..moofs[3]]);
+            // the file has its length, but not all of its content
+            let b = [&good[..len], &vec![0; good.len() - len][..]].concat();
+            std::fs::write(&path, b).unwrap();
+            assert_eq!(repair(&path).unwrap(), Some(3.0), "{len} and zeros");
+        }
+        // zeros in the middle, with video behind them
+        let mut b = good.clone();
+        b[mdat(1) + 5000..moofs[2]].fill(0);
+        std::fs::write(&path, &b).unwrap();
+        assert!(inspect(File::open(&path).unwrap(), Look::Full).unwrap().is_none() && first_seconds(File::open(&path).unwrap(), 30.0, None).is_err());
+    }
+
+    #[test]
+    fn refuses_impossible_pictures_and_parameters() {
+        let path = crate::test_dir().join("mp4-fields-test.mp4");
+        let sets = (vec![0x67, 66, 0, 31], vec![0x68, 1]);
+        let new = || Mp4Writer::new(&path, 1280, 720);
+        let mut w = new();
+        for _ in 0..2 { w.write_chunk(&[fake(500, 7, true, 45_000), fake(300, 7, false, 45_000)], &sets).unwrap() }
+        w.finish().unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let at = |name: &[u8; 4], n: usize| good.windows(4).enumerate().filter(|(_, w)| w == name).nth(n).unwrap().0;
+        let avcc = at(b"avcC", 0) + 4;
+        for chunk in 0..2 {
+            let table = at(b"moof", chunk) - 4 + MOOF;
+            let data = at(b"mdat", chunk) + 4;
+            let set = |at: usize, bytes: &[u8]| { let mut b = good.clone(); b[at..at + bytes.len()].copy_from_slice(bytes); b };
+            let sizes = |a: u32, b: u32| { let mut f = good.clone(); f[table + 4..table + 8].copy_from_slice(&a.to_be_bytes()); f[table + 16..table + 20].copy_from_slice(&b.to_be_bytes()); f };
+            for (what, b) in [
+                ("no key frame", set(table + 8, &0x0101_0000u32.to_be_bytes())), ("key frame that isn't one", set(data + 4, &[0x41])), ("key frame in between", set(table + 20, &KEY.to_be_bytes())),
+                ("no duration", set(table, &[0; 4])), ("no duration", set(table + 12, &[0; 4])), ("very long", set(table, &[0x7f; 4])),
+                ("all in one", sizes(800, 0)), ("all in the other", sizes(0, 800)), ("a byte moved", sizes(501, 299)), ("a byte moved", sizes(499, 301)), ("two in one", sizes(794, 6)),
+                ("no type", set(data + 4, &[0x60])), ("parameters", set(data + 4, &[0x67])), ("not the first slice", set(data + 5, &[0x08])), ("forbidden bit", set(data + 4, &[0xe5])),
+                ("SPS type", set(avcc + 8, &[0x60])), ("SPS length", set(avcc + 6, &[0, 3])), ("SPS length", set(avcc + 6, &[0xff, 0xff])), ("PPS type", set(avcc + 15, &[0x67])),
+                ("PPS length", set(avcc + 13, &[0, 0])), ("PPS length", set(avcc + 13, &[0, 1])), ("PPS length", set(avcc + 13, &[0x40, 0])), ("width", set(at(b"avc1", 0) + 28, &[0, 0])),
+            ] {
+                std::fs::write(&path, &b).unwrap();
+                assert!(repair(&path).unwrap().is_none() && std::fs::read(&path).unwrap() == b, "{what} in {chunk}");
+                assert!(first_seconds(File::open(&path).unwrap(), 30.0, None).is_err(), "{what} in {chunk}");
+            }
+        }
+        // the same isn't written either
+        let bad = |s: Sample| new().prepare(&[fake(9, 1, true, 100), s], &sets).is_err();
+        let with = |change: fn(&mut Sample)| { let mut s = fake(20, 1, false, 100); change(&mut s); s };
+        assert!(!bad(with(|_| ())));
+        let changes: [fn(&mut Sample); 9] = [|s| s.duration = 0, |s| s.duration = u32::MAX, |s| s.data.clear(), |s| s.data.truncate(4), |s| s.data[3] += 1, |s| s.data[3] -= 1, |s| s.data[4] = 0x65, |s| s.key = true, |s| s.data[5] = 0];
+        for (i, change) in changes.into_iter().enumerate() { assert!(bad(with(change)), "{i}") }
+        for (sps, pps) in [(vec![0x60, 66, 0, 31], vec![0x68, 1]), (vec![0x67, 66, 0], vec![0x68, 1]), (vec![0x67; 257], vec![0x68, 1]), (vec![0x67, 66, 0, 31], vec![0x67, 1]), (vec![0x67, 66, 0, 31], vec![0x68]), (vec![0x67, 66, 0, 0], vec![0x68, 1])] {
+            assert!(new().prepare(&[fake(9, 1, true, 100)], &(sps, pps)).is_err());
+        }
+        // several slices make one picture
+        let (a, b) = (fake(9, 1, true, 100), fake(9, 1, true, 100));
+        let mut second = b.data.clone();
+        second[5] = 0x08;
+        assert!(new().prepare(&[Sample { data: [a.data.clone(), second].concat(), ..a.clone() }], &sets).is_ok());
+        assert!(new().prepare(&[Sample { data: [a.data.clone(), b.data].concat(), ..a }], &sets).is_err());
     }
 }

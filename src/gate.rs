@@ -13,11 +13,11 @@ pub fn allowed(p: Period) -> bool { p % 2 == 1 }
 /// settings file to be written.
 pub struct Gate(Mutex<State>);
 
-struct State { armed: bool, schedule: Schedule, setup: bool, period: Period }
+struct State { armed: bool, schedule: Schedule, setup: bool, held: bool, period: Period }
 
 impl State {
     fn check(&mut self, now: i64) -> Period {
-        let open = self.armed && !self.setup && self.schedule.active(now);
+        let open = self.armed && !self.setup && !self.held && self.schedule.active(now);
         if open != allowed(self.period) { self.period += 1 }
         self.period
     }
@@ -25,7 +25,7 @@ impl State {
 
 impl Gate {
     pub fn new(s: &Settings) -> Self {
-        Self(Mutex::new(State { armed: s.armed, schedule: s.schedule.clone(), setup: false, period: 0 }))
+        Self(Mutex::new(State { armed: s.armed, schedule: s.schedule.clone(), setup: false, held: false, period: 0 }))
     }
 
     /// The period at `now` (ms since 1970).
@@ -35,6 +35,13 @@ impl Gate {
     pub fn set_settings(&self, s: &Settings, now: i64) {
         let mut state = self.0.lock().unwrap();
         (state.armed, state.schedule) = (s.armed, s.schedule.clone());
+        state.check(now);
+    }
+
+    /// Stops recording while it isn't certain which settings would survive a power cut.
+    pub fn hold(&self, held: bool, now: i64) {
+        let mut state = self.0.lock().unwrap();
+        state.held = held;
         state.check(now);
     }
 
@@ -111,5 +118,17 @@ mod tests {
         assert_eq!([2, 2].map(|p| s.next(p)), [2, 2]);
         // resumed, and paused and resumed again while old pictures were waiting
         assert_eq!([3, 3, 5, 5, 5, 5].map(|p| s.next(p)), [2, 2, 4, 4, 4, 5]);
+    }
+
+    #[test]
+    fn nothing_is_recorded_while_the_settings_are_uncertain() {
+        let g = Gate::new(&Settings::default());
+        assert_eq!(g.check(0), 1);
+        g.hold(true, 1);
+        assert_eq!(g.check(1), 2);
+        g.set_settings(&Settings { max_clip: 10, ..Settings::default() }, 2);
+        assert_eq!(g.check(2), 2, "still not");
+        g.hold(false, 3);
+        assert_eq!(g.check(3), 3);
     }
 }

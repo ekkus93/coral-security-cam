@@ -6,10 +6,11 @@ use crate::{
     camera::Camera,
     convert::{Chroma, JpegEncoder, draw_boxes, yuyv_to_planar_420, yuyv_to_rgb_average},
     detect::{Detection, Detector},
+    files::{in_place, sync_dir, write_atomic},
     gate::{Gate, Period, Stamp, allowed},
     mail::{CLIP_SECONDS, Mail},
-    mp4::{Mp4Writer, Sample, TIMESCALE, sample_from_annex_b, sync_dir},
-    settings::{Settings, write_atomic},
+    mp4::{Mp4Writer, Sample, TIMESCALE, sample_from_annex_b},
+    settings::{Edit, Rejected, Settings},
     setup::Setup,
     sysinfo::temperature,
     usage::Refused,
@@ -44,10 +45,8 @@ const MAX_WAITING: usize = 6;
 /// Recording pauses when nobody has been seen for this long.
 const PAUSE_AFTER_MS: i64 = 5000;
 const BITRATE: u32 = 2_000_000;
-/// Space for what is written along with a chunk, such as pictures.
-const SPARE: u64 = 1 << 20;
 /// Two seconds of video that is hard to encode.
-const NEXT_CHUNK: u64 = BITRATE as u64 / 2 + SPARE;
+const NEXT_CHUNK: u64 = BITRATE as u64 / 2;
 /// How often to find out whether storage works again after a failure.
 const RETRY: Duration = Duration::from_secs(30);
 /// A snapshot must be this much better to replace the last one, to spare the flash storage.
@@ -118,7 +117,16 @@ pub struct App {
     pub capture: Mutex<Capture>,
     /// Set to end the pipeline: closes the camera and finishes the clip.
     pub stop: AtomicBool,
+    /// The settings are in effect, but may not survive a power cut. Recording waits.
+    pub unsynced: AtomicBool,
+    /// The same for the accounts. They can't be changed on the website then.
+    pub unsynced_users: AtomicBool,
+    /// Failures to queue clips in a row, and when to try again.
+    pub(crate) requeue: Mutex<(u32, Option<Instant>)>,
 }
+
+#[derive(Debug)]
+pub enum NotSaved { Rejected(Rejected), Failed(crate::Error) }
 
 impl App {
     /// Reads what is stored. Call `recover` for what the last stop interrupted.
@@ -135,9 +143,12 @@ impl App {
             live: watch::channel(Arc::default()).0,
             capture: Default::default(),
             stop: Default::default(),
+            unsynced: Default::default(),
+            unsynced_users: Default::default(),
+            requeue: Default::default(),
             data,
         };
-        app.mail.resume(&app.store.list(), now_ms());
+        app.queue_clips(now_ms(), true);
         Ok(app)
     }
 
@@ -145,8 +156,56 @@ impl App {
     /// Call it now and then.
     pub fn recover(&self) {
         let daily = daily_bytes(&self.settings.read().unwrap());
-        let ready = self.store.recover(daily);
-        self.mail.resume(&self.store.list().into_iter().filter(|v| ready.contains(&v.id)).collect::<Vec<_>>(), now_ms());
+        if let Err(e) = self.settle_settings(&self.settings.read().unwrap()) { eprintln!("the settings still can't be saved for good: {e}") }
+        if let Err(e) = self.settle_users() { eprintln!("the accounts still can't be saved for good: {e}") }
+        let ready = !self.store.recover(daily).is_empty();
+        self.queue_clips(now_ms(), ready);
+    }
+
+    /// Queues what wasn't queued before, whatever the reason was. After a
+    /// failure it waits longer each time, unless there is something new.
+    fn queue_clips(&self, now: i64, new: bool) {
+        let mut again = self.requeue.lock().unwrap();
+        if !new && again.1.is_some_and(|t| Instant::now() < t) { return }
+        *again = if self.mail.resume(&self.store.list(), now) { (0, None) } else {
+            (again.0 + 1, Some(Instant::now() + Duration::from_secs(60 << again.0.min(4))))
+        };
+    }
+
+    /// Changes the settings. After an `Unsynced` error they are in effect all
+    /// the same, but nothing is recorded until that is certain to last.
+    pub fn save_settings(&self, edit: &Edit) -> std::result::Result<Settings, NotSaved> {
+        // held so that nothing changes between merging and saving, and file and memory agree
+        let mut current = self.settings.write().unwrap();
+        self.settle_settings(&current).map_err(NotSaved::Failed)?;
+        let new = current.edited(edit).map_err(NotSaved::Rejected)?;
+        let r = self.write_settings(&new);
+        if !in_place(&r) { return Err(NotSaved::Failed(r.unwrap_err())) }
+        *current = new.clone();
+        self.unsynced.store(r.is_err(), Relaxed);
+        self.gate.hold(r.is_err(), now_ms());
+        self.gate.set_settings(&new, now_ms());
+        r.map(|_| new).map_err(NotSaved::Failed)
+    }
+
+    /// Makes sure that the accounts' file will last as it is.
+    pub fn settle_users(&self) -> Result<()> {
+        if self.unsynced_users.load(Relaxed) {
+            crate::web::update_users(&self.data, |_| Ok(true))?;
+            self.unsynced_users.store(false, Relaxed);
+        }
+        Ok(())
+    }
+
+    fn write_settings(&self, s: &Settings) -> Result<()> { write_atomic(&self.data.join("settings.json"), &serde_json::to_vec_pretty(s)?) }
+
+    /// Makes sure that the file has what is in effect.
+    fn settle_settings(&self, s: &Settings) -> Result<()> {
+        if !self.unsynced.load(Relaxed) { return Ok(()) }
+        self.write_settings(s)?;
+        self.unsynced.store(false, Relaxed);
+        self.gate.hold(false, now_ms());
+        Ok(())
     }
 
     fn clip_ready(&self, id: i64) {
@@ -371,6 +430,7 @@ impl<'a> Watcher<'a> {
         let pause = if paused { Some(Pause::Setup) }
             else if !settings.armed { Some(Pause::Off) }
             else if !planned { Some(Pause::Schedule) }
+            else if app.unsynced.load(Relaxed) { Some(Pause::Storage) }
             // before the first piece of video is refused, too
             else { capture.and_then(|c| c.1).or(blocked) };
         app.status.send_modify(|s| {
@@ -650,21 +710,26 @@ fn write_chunk(app: &App, id: i64, w: &mut Mp4Writer, samples: &[Sample], sets: 
     let now = now_ms();
     let limit = daily_bytes(&app.settings.read().unwrap());
     let size = part.size();
-    if !app.store.room_for(size + SPARE) { return Err(storage("there isn't enough free space".into())) }
+    // before old visits are deleted for it
     let ticket = app.store.usage.reserve(now, size, limit, id, w.size() as i64).map_err(|e| match e {
         Refused::Limit => (Pause::DailyLimit, "the daily limit is reached".into()),
         Refused::Failed(e) => { app.store.failed(); storage(e) }
     })?;
-    match w.append(part) {
-        Ok(_) => app.store.usage.settle(ticket, size),
-        Err((written, e)) => {
-            // first, as the clip tells what was written until then
-            app.store.usage.settle(ticket, written);
-            w.trim();
-            app.store.failed();
-            return Err(storage(e));
+    // stays set aside until it is written
+    let Some(_claim) = app.store.room_for(size) else {
+        if let Err(e) = app.store.usage.settle_part(ticket, 0, now) { eprintln!("can't note that nothing was written: {e}") }
+        return Err(storage("there isn't enough free space".into()));
+    };
+    if let Err((written, e)) = w.append(part) {
+        // first, as the clip tells what was written until then; `close` trims it otherwise
+        match app.store.usage.settle_part(ticket, written, now) {
+            Ok(()) => w.trim(),
+            Err(e) => eprintln!("can't note yet how much was written: {e}"),
         }
+        app.store.failed();
+        return Err(storage(e));
     }
+    app.store.usage.settle(ticket);
     app.store.worked();
     Ok(())
 }
@@ -709,7 +774,8 @@ fn write_clips(app: &App, rx: &mpsc::Receiver<Write>) -> Result<()> {
 fn close(app: &App, Clip { id, writer, .. }: Clip) {
     let path = app.store.path(id);
     app.store.shared.set_early(id, None);
-    let finished = writer.finish().and_then(|seconds| {
+    // this also removes what a failed write left, which may still be needed to tell how much that was
+    let finished = app.store.usage.check(now_ms()).and_then(|_| writer.finish()).and_then(|seconds| {
         app.store.usage.flush();
         // what can't be played is kept for a rescue by hand
         let clip = path.join("clip.mp4");
@@ -761,7 +827,7 @@ mod tests {
             w.write_chunk(&samples, &sets).unwrap();
         }
         assert!((w.finish().unwrap() - 90.0 * 0.067).abs() < 0.01);
-        std::fs::write(crate::test_dir().join("clip-test-short.mp4"), crate::mp4::first_seconds(&path, 3.0, None).unwrap().unwrap()).unwrap();
+        std::fs::write(crate::test_dir().join("clip-test-short.mp4"), crate::mp4::first_seconds(std::fs::File::open(&path).unwrap(), 3.0, None).unwrap().unwrap()).unwrap();
     }
 
     fn app(name: &str) -> App {
@@ -772,7 +838,7 @@ mod tests {
         let store = Store::recovered(&data.join("visits"), u64::MAX).unwrap();
         App {
             gate: Gate::new(&settings), settings: settings.into(), mail: Mail::open(&data, store.shared.clone()).unwrap(), store,
-            setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, capture: Default::default(), stop: Default::default(),
+            setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, capture: Default::default(), stop: Default::default(), unsynced: Default::default(), unsynced_users: Default::default(), requeue: Default::default(),
         }
     }
     fn small(mark: u8, period: Period) -> Record { Record::Frame(Arc::new(Frame { data: vec![mark], at: Instant::now(), period })) }
@@ -1002,7 +1068,7 @@ mod tests {
         // one second and 400 kB
         let chunk = || {
             let (tx, rx) = mpsc::channel();
-            tx.send(Ok((vec![Sample { data: vec![7; 400_000], key: true, duration: 90_000 }], sets.clone()))).unwrap();
+            tx.send(Ok((vec![crate::mp4::fake(400_000, 7, true, 90_000)], sets.clone()))).unwrap();
             Write::Chunk(rx)
         };
         // the free space before each chunk; returns the clip's length
@@ -1022,7 +1088,7 @@ mod tests {
             assert!(!v.saving);
             let path = app.store.path(id).join("clip.mp4");
             assert_eq!(v.clip_seconds.is_some(), path.exists());
-            if path.exists() { let f = crate::mp4::inspect(&path).unwrap().unwrap(); assert!(f.complete && Some(f.seconds) == v.clip_seconds) }
+            if path.exists() { let f = crate::mp4::inspect(std::fs::File::open(&path).unwrap(), crate::mp4::Look::Full).unwrap().unwrap(); assert!(f.complete && Some(f.seconds) == v.clip_seconds) }
             v.clip_seconds
         };
         let (much, full) = (1 << 40, 300 << 20);
@@ -1207,7 +1273,7 @@ mod tests {
     /// A clip of two seconds that isn't finished.
     fn two_seconds(app: &App, id: i64) -> Clip {
         let mut writer = Mp4Writer::new(&app.store.path(id).join("clip.mp4"), 1280, 720);
-        for _ in 0..2 { writer.write_chunk(&[Sample { data: vec![0, 0, 0, 1, 9], key: true, duration: 90_000 }], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap() }
+        for _ in 0..2 { writer.write_chunk(&[crate::mp4::fake(6, 1, true, 90_000)], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap() }
         Clip { id, writer, stopped: false, mailed: false }
     }
 
@@ -1300,68 +1366,29 @@ mod tests {
         assert_eq!(clips(), 0);
     }
 
-    /// Needs a small file system of its own; see scripts/test-full-disk.sh.
-    const SMALL_DISK: u64 = 8 << 20;
-
-    /// Opens a directory if it is the root of an empty file system in memory, of
-    /// the expected size, that nobody else can see. Anything else must not be
-    /// filled. What is checked is what is open, so use it through `/proc/self/fd`:
-    /// another directory with the same name later on changes nothing then.
-    fn small_disk(dir: &std::path::Path) -> Option<std::fs::File> {
-        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-        if !dir.is_absolute() { return None }
-        let f = std::fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(dir).ok()?;
-        let fd = f.as_raw_fd();
-        // SAFETY: fstatfs fills the struct on success.
-        let fs = unsafe {
-            let mut s: libc::statfs = std::mem::zeroed();
-            if libc::fstatfs(fd, &mut s) != 0 { return None }
-            s
-        };
-        if fs.f_type as i64 != 0x0102_1994 || fs.f_blocks as u64 * fs.f_bsize as u64 != SMALL_DISK { return None }
-        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
-        let id = info.lines().find_map(|l| l.strip_prefix("mnt_id:"))?.trim().to_string();
-        // number, parent, device, root in it, where it is, options, tags, "-", type
-        let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-        let mounts: Vec<Vec<&str>> = mounts.lines().map(|l| l.split(' ').collect()).collect();
-        let m = mounts.iter().find(|m| m[0] == id)?;
-        let place = std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
-        let private = m.get(6) == Some(&"-") && m.get(7) == Some(&"tmpfs");
-        let once = mounts.iter().filter(|o| o[2] == m[2]).count() == 1;
-        let empty = std::fs::read_dir(format!("/proc/self/fd/{fd}")).ok()?.next().is_none();
-        (private && once && empty && m[3] == "/" && std::path::Path::new(m[4]) == place).then_some(f)
-    }
-
-    #[test]
-    fn only_fills_the_small_disk() {
-        for dir in [&*crate::test_dir(), "/dev/shm".as_ref(), "/".as_ref(), "/proc".as_ref(), "/not/there".as_ref(), "tmp".as_ref()] { assert!(small_disk(dir).is_none(), "{}", dir.display()) }
-    }
-
     #[test]
     #[ignore]
     fn works_on_a_full_disk() {
-        use std::os::fd::AsRawFd;
-        let dir = PathBuf::from(std::env::var("SMALL_DISK").expect("SMALL_DISK isn't set"));
-        let disk = small_disk(&dir).unwrap_or_else(|| panic!("{} isn't the disk made by scripts/test-full-disk.sh", dir.display()));
+        use std::{cell::Cell, os::fd::AsRawFd};
+        use crate::small_disk::{self, SIZE};
+        // the disk made by scripts/test-full-disk.sh; nothing is written until this is sure
+        let var = |name| std::env::var(name).ok();
+        let disk = small_disk::claim(var("SMALL_DISK").as_deref(), var("SMALL_DISK_FD").as_deref(), var("SMALL_DISK_TOKEN").as_deref()).unwrap_or_else(|why| panic!("{why}"));
         let data = PathBuf::from(format!("/proc/self/fd/{}", disk.as_raw_fd()));
-        // a directory on it, a link to it, and the disk once it was used
-        std::fs::create_dir(data.join("inside")).unwrap();
-        std::os::unix::fs::symlink(&dir, data.join("link")).unwrap();
-        for d in [dir.join("inside"), dir.join("link"), dir.clone()] { assert!(small_disk(&d).is_none(), "{}", d.display()) }
-        std::fs::remove_dir(data.join("inside")).unwrap();
-        std::fs::remove_file(data.join("link")).unwrap();
-        assert!(small_disk(&dir).is_some());
         // pretends to have space, so that writing itself fails
         let open = || { let mut a = App::open(data.clone()).unwrap(); a.store = Store::with_free(&data.join("visits"), Box::new(|_| Ok(1 << 40))).unwrap(); a };
+        // hardly more than the disk holds, even if nothing stopped it
+        let video = Cell::new(SIZE + 1_200_000);
         let record = |app: &App, id: i64, chunks: usize| {
             app.store.add(Visit { id, saving: true, ..Visit::default() }).unwrap();
             let (tx, rx) = mpsc::channel();
             tx.send(Write::Open(id)).unwrap();
-            // hardly more than the disk holds, even if nothing stopped it
-            assert!(chunks as u64 * 400_000 <= SMALL_DISK + 400_000);
             for _ in 0..chunks {
+                let mut left = video.get();
+                let bytes = small_disk::media(&mut left, 400_000).expect("more video than the disk is meant to get");
+                video.set(left);
                 let (reply, chunk) = mpsc::channel();
-                reply.send(Ok((vec![Sample { data: vec![7; 400_000], key: true, duration: 90_000 }], (vec![0x67, 66, 0, 31], vec![0x68, 1])))).unwrap();
+                reply.send(Ok((vec![Sample { data: bytes, key: true, duration: 90_000 }], (vec![0x67, 66, 0, 31], vec![0x68, 1])))).unwrap();
                 tx.send(Write::Chunk(chunk)).unwrap();
             }
             tx.send(Write::Close).unwrap();
@@ -1378,12 +1405,9 @@ mod tests {
         drop(app);
         // not one byte left
         let filler = data.join("filler");
-        let mut f = std::fs::File::create(&filler).unwrap();
-        let mut left = SMALL_DISK;
-        for size in [1 << 16, 1] {
-            while left > 0 && let Ok(n) = std::io::Write::write(&mut f, &vec![0; size.min(left as usize)]) { left -= n as u64 }
-        }
-        assert!(left > 0, "the disk wasn't full");
+        let mut f = std::fs::File::create_new(&filler).unwrap();
+        let (_, why) = small_disk::fill(&mut f, SIZE);
+        assert_eq!(why, Some(std::io::ErrorKind::StorageFull), "the disk wasn't full");
         std::fs::remove_file(data.join("visits/check")).unwrap_err();
 
         let app = App::open(data.clone()).unwrap();
@@ -1404,5 +1428,131 @@ mod tests {
         assert_eq!(see(&app), None);
         assert_eq!(record(&app, 3, 2), Some(2.0));
         assert!(app.store.usage.recent(now_ms()) >= used + 800_000, "deleted video still counts");
+    }
+
+    #[test]
+    fn uncertain_settings_are_in_effect_but_record_nothing() {
+        use crate::files::{Unsynced, broken};
+        let app = app("unsure-test");
+        let edit = |base: &str, changes: &str| serde_json::from_str::<Edit>(&format!(r#"{{"base":{base},"changes":{changes}}}"#)).unwrap();
+        let file = || Settings::load(&app.data.join("settings.json")).unwrap();
+        let shown = || {
+            let (tx, _rx) = mpsc::channel();
+            let picture = Arc::new(Frame { data: vec![128; WIDTH * HEIGHT * 2], at: Instant::now(), period: 1 });
+            Watcher::new(&app, &tx, &AtomicI64::new(0)).unwrap().see(&picture, &[], now_ms()).unwrap();
+            app.status.borrow().pause
+        };
+        let period = app.gate.check(now_ms());
+        assert!(period % 2 == 1 && shown().is_none());
+        broken::set(&app.data, true);
+        let e = app.save_settings(&edit(r#"{"max_clip":60}"#, r#"{"max_clip":77}"#));
+        assert!(matches!(e, Err(NotSaved::Failed(e)) if e.is::<Unsynced>()));
+        // the same everywhere
+        assert!(app.settings.read().unwrap().max_clip == 77 && file().max_clip == 77);
+        assert!(app.gate.check(now_ms()).is_multiple_of(2) && shown() == Some(Pause::Storage));
+        // no other change until that is certain, also not the way back
+        assert!(app.save_settings(&edit(r#"{"max_clip":77}"#, r#"{"max_clip":60}"#)).is_err());
+        assert!(app.settings.read().unwrap().max_clip == 77 && file().max_clip == 77);
+        app.recover();
+        assert!(app.gate.check(now_ms()).is_multiple_of(2));
+        broken::set(&app.data, false);
+        app.recover();
+        assert!(app.gate.check(now_ms()) > period && app.gate.check(now_ms()) % 2 == 1 && shown().is_none());
+        // not saved at all: nothing changes
+        std::fs::create_dir(app.data.join("settings.tmp")).unwrap();
+        let e = app.save_settings(&edit(r#"{"max_clip":77}"#, r#"{"max_clip":60}"#));
+        assert!(matches!(e, Err(NotSaved::Failed(e)) if !e.is::<Unsynced>()));
+        assert!(app.settings.read().unwrap().max_clip == 77 && file().max_clip == 77 && app.gate.check(now_ms()) % 2 == 1);
+    }
+
+    #[test]
+    fn a_clip_email_that_could_not_be_queued_is_tried_again() {
+        let app = app("requeue-test");
+        app.mail.save(crate::mail::Config { enabled: true, gap: 0, from: "cam@gmail.com".into(), to: vec!["ann@example.com".into()], password: "x".into(), ..Default::default() }).unwrap();
+        let id = now_ms();
+        app.store.add(Visit { id, end: Some(id), saving: true, ..Visit::default() }).unwrap();
+        app.mail.arrived(id).unwrap();
+        let outbox = app.data.join("outbox");
+        let clip = || outbox.join(format!("{id}-b.json")).exists();
+        // in the way of the new file
+        std::fs::create_dir(outbox.join(format!("{id}-b.tmp"))).unwrap();
+        close(&app, two_seconds(&app, id));
+        assert!(app.store.has_clip(id) && !clip());
+        app.recover();
+        assert!(!clip() && app.requeue.lock().unwrap().0 == 1);
+        std::fs::remove_dir(outbox.join(format!("{id}-b.tmp"))).unwrap();
+        app.recover();
+        assert!(!clip(), "waits a minute");
+        app.requeue.lock().unwrap().1 = Some(Instant::now());
+        app.recover();
+        assert!(clip() && *app.requeue.lock().unwrap() == (0, None));
+        // only once
+        std::fs::remove_file(outbox.join(format!("{id}-b.json"))).unwrap();
+        app.recover();
+        assert!(!clip());
+    }
+
+    /// Fails after the last byte, with nothing to tell how much that was.
+    #[test]
+    fn an_unknown_remainder_is_kept_until_it_is_counted() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let app = app("remainder-test");
+        app.store.add(Visit { id: 1, end: Some(1), saving: true, ..Visit::default() }).unwrap();
+        let file = app.store.path(1).join("clip.mp4");
+        // the start of what would come next
+        let mut longer = two_seconds(&app, 1);
+        let before = std::fs::metadata(&file).unwrap().len();
+        longer.writer.write_chunk(&[crate::mp4::fake(4000, 1, true, 90_000)], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap();
+        let next = std::fs::read(&file).unwrap()[before as usize..].to_vec();
+        std::fs::remove_file(&file).unwrap();
+        let c = two_seconds(&app, 1);
+        let now = now_ms();
+        let ticket = app.store.usage.reserve(now, 5000, u64::MAX, 1, before as i64).unwrap_or_else(|_| panic!());
+        std::io::Write::write_all(&mut std::fs::File::options().append(true).open(&file).unwrap(), &next[..1234]).unwrap();
+        app.store.usage.fail_sync_after.store(0, Relaxed);
+        std::fs::create_dir(app.data.join("visits/usage.tmp")).unwrap();
+        assert!(app.store.usage.settle_part(ticket, 1234, now).is_err());
+        close(&app, c);
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), before + 1234, "the only proof");
+        assert!(!app.store.has_clip(1));
+        std::fs::remove_dir(app.data.join("visits/usage.tmp")).unwrap();
+        app.store.usage.fail_sync_after.store(u64::MAX, Relaxed);
+        app.recover();
+        assert!(app.store.has_clip(1));
+        let copy = std::fs::metadata(&file).unwrap().len();
+        assert!(copy == before && app.store.usage.recent(now_ms()) == 1234 + copy);
+    }
+
+    #[test]
+    fn the_daily_limit_never_costs_an_old_visit() {
+        let mut app = app("order-test");
+        app.store = Store::with_free(&app.data.join("visits"), Box::new(|_| Ok(0))).unwrap();
+        for id in 1..=2 { app.store.add(Visit { id, end: Some(id), ..Visit::default() }).unwrap(); }
+        let record = |app: &App| {
+            app.store.add(Visit { id: 3, saving: true, ..Visit::default() }).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let (reply, chunk) = mpsc::channel();
+            reply.send(Ok((vec![crate::mp4::fake(400_000, 7, true, 90_000)], (vec![0x67, 66, 0, 31], vec![0x68, 1])))).unwrap();
+            for w in [Write::Open(3), Write::Chunk(chunk), Write::Close] { tx.send(w).unwrap() }
+            drop(tx);
+            write_clips(app, &rx).unwrap();
+            app.capture.lock().unwrap().stopped.unwrap().1
+        };
+        app.settings.write().unwrap().daily_mb = 0;
+        assert_eq!(record(&app), Pause::DailyLimit);
+        assert_eq!(app.store.list().iter().map(|v| v.id).collect::<Vec<_>>(), [3, 2, 1]);
+        // allowed, but there is no room even without them; that costs nothing of the daily limit
+        app.settings.write().unwrap().daily_mb = 500;
+        app.store.update(3, |v| (v.end, v.saving) = (None, false)).unwrap();
+        app.store.update(3, |v| v.saving = true).unwrap();
+        *app.capture.lock().unwrap() = Default::default();
+        let (tx, rx) = mpsc::channel();
+        let (reply, chunk) = mpsc::channel();
+        reply.send(Ok((vec![crate::mp4::fake(400_000, 7, true, 90_000)], (vec![0x67, 66, 0, 31], vec![0x68, 1])))).unwrap();
+        for w in [Write::Open(3), Write::Chunk(chunk), Write::Close] { tx.send(w).unwrap() }
+        drop(tx);
+        write_clips(&app, &rx).unwrap();
+        assert_eq!(app.capture.lock().unwrap().stopped.unwrap().1, Pause::Storage);
+        assert_eq!(app.store.usage.recent(now_ms()), 0);
     }
 }

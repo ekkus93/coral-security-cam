@@ -1,6 +1,6 @@
 //! HTTPS server: login, live view, visits, settings and the web interface.
 
-use crate::{Result, mail::Config, pipeline::{App, now_ms}, settings::{Edit, Rejected, Settings, write_atomic}, setup::Setup};
+use crate::{Result, files::{Unsynced, in_place, write_atomic}, mail::Config, pipeline::{App, NotSaved, now_ms}, settings::{Edit, Rejected, Settings}, setup::Setup};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Extension, Json, Router,
@@ -18,8 +18,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::fs::File;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, lchown};
-use std::sync::{Arc, Mutex};
+use std::os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt, lchown}};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, atomic::Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tokio_stream::{StreamExt, wrappers::WatchStream};
 use tower::ServiceExt;
@@ -78,6 +79,13 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 }
 type Api<T> = std::result::Result<T, ApiError>;
 
+/// A change that is in effect, but not certain to last. `while_unsure` is what
+/// doesn't work until then.
+fn unsure(e: &crate::Error, while_unsure: &str) -> ApiError {
+    eprintln!("web: {e}");
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("The change is in effect, but the storage has a problem, so a power cut could undo it. {while_unsure} until the camera has saved it for good. Reload this page to see how things are now."))
+}
+
 pub fn hash_password(password: &str) -> Result<String> {
     if password.chars().count() < MIN_PASSWORD { return Err(format!("the password needs at least {MIN_PASSWORD} characters").into()) }
     let mut salt = [0; 16];
@@ -100,6 +108,7 @@ pub fn load_users(data: &std::path::Path) -> Result<Users> {
 
 /// Changes the accounts, one writer at a time: the command line and the running website are separate processes,
 /// so they share a lock file. `change` gets the accounts as they are now; they are saved only if it returns true.
+/// After an `Unsynced` error, the change is in effect all the same.
 pub fn update_users(data: &std::path::Path, change: impl FnOnce(&mut Users) -> Result<bool>) -> Result<bool> {
     let lock_file = data.join("users.lock");
     let lock = File::options().read(true).append(true).create(true).mode(0o600).open(&lock_file)?;
@@ -108,9 +117,9 @@ pub fn update_users(data: &std::path::Path, change: impl FnOnce(&mut Users) -> R
     let mut users = load_users(data)?;
     if !change(&mut users)? { return Ok(false) }
     let file = data.join("users.json");
-    write_atomic(&file, &serde_json::to_vec_pretty(&users)?)?;
-    give_to_owner(data, &file)?;
-    Ok(true)
+    let saved = write_atomic(&file, &serde_json::to_vec_pretty(&users)?);
+    if in_place(&saved) { give_to_owner(data, &file)? }
+    saved.map(|_| true)
 }
 
 /// Files made by root would lock out the service's user, so they get the data directory's owner.
@@ -245,16 +254,23 @@ async fn change_password(State(web): Shared, ConnectInfo(from): ConnectInfo<Sock
     web.count_try(from.ip())?;
     let (w, user) = (web.clone(), me.user.clone());
     let changed = tokio::task::spawn_blocking(move || {
-        update_users(&w.app.data, |users| {
+        // what happened to the last change has to be certain first
+        w.app.settle_users()?;
+        let r = update_users(&w.app.data, |users| {
             if !login_ok(users, &user, &body.current) { return Ok(false) }
             users.insert(user, hash_password(&body.new)?);
             Ok(true)
-        }).map_err(|e| e.to_string())
-    }).await.map_err(internal)?.map_err(internal)?;
+        });
+        // still a change, so other logins have to end
+        if r.as_ref().is_err_and(|e| e.is::<Unsynced>()) { w.app.unsynced_users.store(true, Relaxed); return Ok((true, r.err())) }
+        r.map(|changed| (changed, None))
+    }).await.map_err(internal)?;
+    let (changed, problem) = changed.map_err(|e: crate::Error| internal(e))?;
     // not 401, which would mean that the login has ended
     if !changed { return Err(ApiError(StatusCode::FORBIDDEN, "The current password is wrong".into())) }
     web.failures.lock().unwrap().remove(&from.ip());
     web.sessions.lock().unwrap().retain(|token, s| s.user != me.user || *token == me.token);
+    if let Some(e) = problem { return Err(unsure(&e, "Use the new password; it can't be changed again")) }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -280,11 +296,16 @@ async fn visit_file(State(web): Shared, Path((id, file)): Path<(i64, String)>, r
     if !matches!(file.as_str(), "snapshot.jpg" | "clip.mp4") {
         return Err(ApiError(StatusCode::NOT_FOUND, "No such file".into()));
     }
-    if file == "clip.mp4" && !web.app.store.has_clip(id) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "This visit has no complete clip".into()));
-    }
-    // ServeFile answers range requests, which video seeking needs
-    Ok(ServeFile::new(web.app.store.path(id).join(file)).oneshot(req).await.map_err(internal)?.map(Body::new))
+    let clip = file == "clip.mp4";
+    // a clip is looked at closely when it is asked for the first time
+    let found = tokio::task::spawn_blocking(move || if clip { web.app.store.clip(id) } else { web.app.store.picture(id, &file) }.map_err(|e| e.to_string())).await.map_err(internal)?.map_err(internal)?;
+    let Some(found) = found else { return Err(ApiError(StatusCode::NOT_FOUND, if clip { "This visit has no complete clip" } else { "This visit has no picture" }.into())) };
+    // ServeFile answers range requests, which video seeking needs. It gets the
+    // file that was checked, not whatever has its name by now.
+    let kind = if clip { mime_guess::mime::Mime::from_str("video/mp4") } else { Ok(mime_guess::mime::IMAGE_JPEG) }.map_err(internal)?;
+    let res = ServeFile::new_with_mime(format!("/proc/self/fd/{}", found.as_raw_fd()), &kind).oneshot(req).await.map_err(internal)?.map(Body::new);
+    drop(found); // it has its own by now
+    Ok(res)
 }
 
 async fn delete_visit(State(web): Shared, Path(id): Path<i64>) -> Api<StatusCode> {
@@ -298,17 +319,13 @@ async fn save_settings(State(web): Shared, Json(body): Json<serde_json::Value>) 
         return Err(ApiError(StatusCode::CONFLICT, "This page is out of date. Reload it, then save again.".into()));
     }
     let edit: Edit = serde_json::from_value(body).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-    // hold the lock so that nothing changes between merging and saving, and file and memory agree
-    let mut current = web.app.settings.write().unwrap();
-    let new = current.edited(&edit).map_err(|e| match e {
-        Rejected::Stale => ApiError(StatusCode::CONFLICT, "These settings were changed somewhere else".into()),
-        Rejected::Invalid(why) => ApiError(StatusCode::BAD_REQUEST, why),
-    })?;
-    let data = serde_json::to_vec_pretty(&new).map_err(internal)?;
-    write_atomic(&web.app.data.join("settings.json"), &data).map_err(internal)?;
-    *current = new.clone();
-    web.app.gate.set_settings(&new, now_ms());
-    Ok(Json(new))
+    let saved = tokio::task::spawn_blocking(move || web.app.save_settings(&edit)).await.map_err(internal)?;
+    saved.map(Json).map_err(|e| match e {
+        NotSaved::Rejected(Rejected::Stale) => ApiError(StatusCode::CONFLICT, "These settings were changed somewhere else".into()),
+        NotSaved::Rejected(Rejected::Invalid(why)) => ApiError(StatusCode::BAD_REQUEST, why),
+        NotSaved::Failed(e) if e.is::<Unsynced>() => unsure(&e, "Nothing is recorded"),
+        NotSaved::Failed(e) => internal(e),
+    })
 }
 
 #[derive(Deserialize)]
@@ -339,7 +356,11 @@ async fn save_email(State(web): Shared, Json(body): Json<serde_json::Value>) -> 
         return Err(ApiError(StatusCode::CONFLICT, "This page is out of date. Reload it, then save again.".into()));
     }
     let edit: EmailEdit = serde_json::from_value(body).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-    if !web.app.mail.edit(edit.revision, edit.config).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))? {
+    // can wait for an email that is being sent
+    let w = web.clone();
+    let saved = tokio::task::spawn_blocking(move || w.app.mail.edit(edit.revision, edit.config)).await.map_err(internal)?;
+    let saved = saved.map_err(|e| if e.is::<Unsynced>() { unsure(&e, "No emails are sent") } else if e.is::<std::io::Error>() { internal(e) } else { ApiError(StatusCode::BAD_REQUEST, e.to_string()) })?;
+    if !saved {
         return Err(ApiError(StatusCode::CONFLICT, "Not saved: the email settings were changed elsewhere, such as in another tab. Reload the page to see them, then make your change again.".into()));
     }
     Ok(Json(web.app.mail.view()))
@@ -380,9 +401,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         let store = Store::open(&data.join("visits")).unwrap();
         store.add(Visit { id: 5, end: Some(9), people: 1, clip_seconds: Some(1.0), saving: false, key: 0, start: 0 }).unwrap();
-        std::fs::write(store.path(5).join("clip.mp4"), b"0123456789").unwrap();
+        let mut w = crate::mp4::Mp4Writer::new(&store.path(5).join("clip.mp4"), 1280, 720);
+        w.write_chunk(&[crate::mp4::fake(500, 7, true, 90_000)], &(vec![0x67, 66, 0, 31], vec![0x68, 1])).unwrap();
+        w.finish().unwrap();
+        std::fs::write(store.path(5).join("snapshot.jpg"), b"0123456789").unwrap();
         add_user(&data, "ann", "correct horse");
-        let app = App { gate: crate::gate::Gate::new(&Settings::default()), settings: Default::default(), mail: Mail::open(&data, store.shared.clone()).unwrap(), store, setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, capture: Default::default(), stop: Default::default() };
+        let app = App { gate: crate::gate::Gate::new(&Settings::default()), settings: Default::default(), mail: Mail::open(&data, store.shared.clone()).unwrap(), store, setup: Default::default(), data, status: watch::channel(Status::default()).0, live: watch::channel(Default::default()).0, capture: Default::default(), stop: Default::default(), unsynced: Default::default(), unsynced_users: Default::default(), requeue: Default::default() };
         Arc::new(app)
     }
 
@@ -424,7 +448,12 @@ mod tests {
         assert_eq!(send(&r, "GET", "/api/visits", c, None, "").await.status(), 200);
         let part = send(&r, "GET", "/api/visits/5/clip.mp4", c, None, "").await;
         assert_eq!(part.status(), 206);
-        assert_eq!(axum::body::to_bytes(part.into_body(), 100).await.unwrap(), "234");
+        assert_eq!(part.headers()["content-type"], "video/mp4");
+        // bytes 2 to 4 of the size and the name of the first box
+        assert_eq!(axum::body::to_bytes(part.into_body(), 100).await.unwrap()[2..], b"f"[..]);
+        let picture = send(&r, "GET", "/api/visits/5/snapshot.jpg", c, None, "").await;
+        assert!(picture.status() == 206 && picture.headers()["content-type"] == "image/jpeg");
+        assert_eq!(axum::body::to_bytes(picture.into_body(), 100).await.unwrap(), "234");
         assert_eq!(send(&r, "GET", "/api/visits/5/visit.json", c, None, "").await.status(), 404);
         assert_eq!(send(&r, "GET", "/api/visits/5/..%2f..%2fsettings.json", c, None, "").await.status(), 404);
         assert_eq!(send(&r, "PUT", "/api/settings", c, HERE, r#"{"base":{"threshold":0.5},"changes":{"threshold":7}}"#).await.status(), 400);
@@ -581,5 +610,46 @@ mod tests {
         }
         assert_eq!(send(&r, "POST", "/api/login", "", HERE, r#"{"user":"ann","password":"correct horse"}"#).await.status(), 429);
         assert!(wait_after(4).is_zero() && wait_after(6) == Duration::from_secs(10) && wait_after(1000) == Duration::from_secs(900));
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_password_change_is_one() {
+        let app = server_app("web-test-11");
+        let r = router(app.clone());
+        let (mine, other) = (log_in(&r, "correct horse").await.unwrap(), log_in(&r, "correct horse").await.unwrap());
+        let change = |current: &str, new: &str| json!({ "current": current, "new": new }).to_string();
+        crate::files::broken::set(&app.data, true);
+        let res = send(&r, "PUT", "/api/password", &mine, HERE, &change("correct horse", "battery staple")).await;
+        assert_eq!(res.status(), 500);
+        assert!(String::from_utf8_lossy(&axum::body::to_bytes(res.into_body(), 5000).await.unwrap()).contains("Use the new password"));
+        assert_eq!(send(&r, "GET", "/api/session", &other, None, "").await.status(), 401, "signed out all the same");
+        assert_eq!(send(&r, "GET", "/api/session", &mine, None, "").await.status(), 200);
+        assert!(log_in(&r, "correct horse").await.is_none() && log_in(&r, "battery staple").await.is_some());
+        // not again until that is certain
+        assert_eq!(send(&r, "PUT", "/api/password", &mine, HERE, &change("battery staple", "third password")).await.status(), 500);
+        assert!(log_in(&r, "battery staple").await.is_some());
+        crate::files::broken::set(&app.data, false);
+        app.recover();
+        assert!(!app.unsynced_users.load(Relaxed));
+        assert_eq!(send(&r, "PUT", "/api/password", &mine, HERE, &change("battery staple", "third password")).await.status(), 204);
+        assert!(log_in(&r, "third password").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn says_when_a_change_may_not_last() {
+        let app = server_app("web-test-12");
+        let r = router(app.clone());
+        let c = log_in(&r, "correct horse").await.unwrap();
+        crate::files::broken::set(&app.data, true);
+        let text = async |path: &str, body: &str| {
+            let res = send(&r, "PUT", path, &c, HERE, body).await;
+            assert_eq!(res.status(), 500);
+            String::from_utf8_lossy(&axum::body::to_bytes(res.into_body(), 5000).await.unwrap()).into_owned()
+        };
+        assert!(text("/api/settings", r#"{"base":{"max_clip":60},"changes":{"max_clip":77}}"#).await.contains("Nothing is recorded"));
+        assert_eq!(app.settings.read().unwrap().max_clip, 77);
+        let email = r#"{"revision":0,"config":{"enabled":true,"from":"a@gmail.com","to":["b@example.com"],"password":"topsecret"}}"#;
+        assert!(text("/api/email", email).await.contains("No emails are sent"));
+        crate::files::broken::set(&app.data, false);
     }
 }
