@@ -2,7 +2,7 @@
 """Score compare_models output. Usage: score_models.py truth.json results.tsv...
 A picture with people counts as found if a detection overlaps a real person
 (IoU >= 0.4); a picture without people is a false alarm if anything is found."""
-import json, sys
+import json, math, sys
 from collections import defaultdict
 
 truth = json.load(open(sys.argv[1]))
@@ -13,28 +13,38 @@ def iou(a, b):
     area = lambda r: (r[2] - r[0]) * (r[3] - r[1])
     return h * w / (area(a) + area(b) - h * w)
 scores, ms, seen = defaultdict(lambda: defaultdict(list)), {}, set()
+photos, bad = set(), defaultdict(list)
 for path in sys.argv[2:]:
     for line in open(path):
         p = line.rstrip('\n').split('\t')
         if p[0] == '#':
-            try: ms[p[1]] = (p[2], float(p[3]))
+            try:
+                if not 0 < float(p[3]) < math.inf: raise ValueError
+                ms[p[1]] = (p[2], float(p[3]))
             except (IndexError, ValueError): print(f'{path}: unusable line: {line.strip()}', file=sys.stderr)
             continue
         if len(p) != 4: continue
         model, method, photo, dets = p
         group = '-'.join(photo.split('-')[:2])
-        dets = [list(map(float, d.split())) for d in dets.split(';') if d]
+        seen.add((model, method))
+        if (model, method, photo) in photos: bad[model, method].append(f'{photo} is there twice')
+        photos.add((model, method, photo))
+        try:
+            dets = [list(map(float, d.split())) for d in dets.split(';') if d]
+            if not all(len(d) == 5 and all(map(math.isfinite, d)) and 0 <= d[0] <= 1 for d in dets): raise ValueError
+        except ValueError:
+            bad[model, method].append(f'unusable detection in {photo}')
+            continue
         people = OWN_PERSON if group == 'own-people' else truth.get(photo, [])
         if people: dets = [d for d in dets if any(iou(d[1:], t) >= 0.4 for t in people)]
-        seen.add((model, method))
         scores[model, method][group].append(max((d[0] for d in dets), default=0))
 GROUPS = {'coco-far': 25, 'coco-middle': 25, 'coco-near': 25, 'coco-empty': 40, 'own-people': 10, 'own-empty': 20}
-def problems(model, groups):
+def problems(model, method, groups):
     """What is missing for a fair comparison."""
     found = [] if model in ms else ['no line with its time']
-    return found + [f'{len(groups.get(g, []))} of {n} photos "{g}"' for g, n in GROUPS.items() if len(groups.get(g, [])) != n]
-for (model, method), g in sorted(scores.items()):
-    if p := problems(model, g):
+    return found + bad[model, method][:3] + [f'{len(groups.get(g, []))} of {n} photos "{g}"' for g, n in GROUPS.items() if len(groups.get(g, [])) != n]
+for model, method in sorted(seen):
+    if p := problems(model, method, scores[model, method]):
         print(f"left out {model} ({method}): {', '.join(p)}", file=sys.stderr)
         del scores[model, method]
 for model in sorted(set(ms) - {m for m, _ in seen}): print(f'left out {model}: no results', file=sys.stderr)

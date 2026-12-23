@@ -40,6 +40,19 @@ class Score(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout), (1, ''))
             self.assertIn(why, r.stderr)
 
+    def test_invalid(self):
+        good = results('m')
+        for text, why in [(good.replace('coco-near-1.jpg', 'coco-near-2.jpg'), 'coco-near-2.jpg is there twice'), (good.replace('12.5', 'nan'), 'unusable line'), (good.replace('12.5', 'inf'), 'unusable line'),
+                          (good.replace('12.5', '-1'), 'unusable line'), (good.replace(BOX, '0.04 0.27'), 'unusable detection in coco-far-0.jpg'), (good.replace('0.800 ', 'nan '), 'unusable detection'),
+                          (good.replace('0.800 ', 'x '), 'unusable detection'), (good.replace(' 0.93', ' inf'), 'unusable detection')]:
+            r = self.run_it(text)
+            self.assertEqual((r.returncode, r.stdout), (1, ''), why)
+            self.assertIn(why, r.stderr)
+        # only one of the two resize methods
+        r = self.run_it('\n'.join(l.replace('0.800 ', 'x ') if '\tnearest\t' in l else l for l in good.split('\n')))
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue('left out m (nearest)' in r.stderr and '(average)' not in r.stderr)
+
     def test_mixed(self):
         r = self.run_it(results('good') + results('bad', counts={'coco-near': 24}))
         self.assertEqual((r.returncode, r.stdout), (0, self.run_it(results('good')).stdout))
