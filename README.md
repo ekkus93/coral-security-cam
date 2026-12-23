@@ -98,12 +98,14 @@ stored unencrypted on the board, so a separate Gmail account is safer.
 Without a connection, emails wait for up to two days. A waiting email is cancelled
 for good if the sender or recipients change, alerts or that kind of alert are
 switched off, or its visit is deleted. Correcting the app password keeps it.
-This works until the moment when Gmail gets the message; one that is on its way
-can't be stopped, but isn't tried again either.
+This works until the moment when the camera begins to hand the message to Gmail;
+one that is on its way can't be stopped, but isn't tried again either.
 
-If the camera stopped before a clip was sent, the next start sends it. If it stops
-just while Gmail is taking an email, that one may come twice. An email isn't sent
-at all while the camera can't note that it was, as on a read-only disk. If its
+A clip is only sent once it is safely stored. If the camera stopped before that,
+the next start repairs and sends it, up to two days after the visit began. After
+Gmail has taken an email, the camera notes that on its disk, and tries until it
+works. If the camera loses power, or stops, before then, that email may come twice.
+An email isn't sent at all while that can't be noted, as on a read-only disk. If its
 visit can't be read for a while, it is tried again for two days.
 
 If the settings were changed in another tab meanwhile, saving is refused, so that
@@ -114,11 +116,12 @@ an old page can't bring back a recipient who was removed.
 Settings, logins and recordings are in `/var/lib/coral-security-cam`; the messages
 of `journalctl -u coral-security-cam` tell what is wrong.
 
-- **A clip was cut off by a power cut:** the next start repairs it. The
-  last seconds are lost, up to about half a minute.
-- **A clip stays at "saving the clip":** it couldn't be written or checked, so the
-  visit can't be deleted yet. Restarting the camera tries again. A repair may need
-  room for a copy of the clip, on the disk and within the daily limit.
+- **A clip was cut off by a power cut:** the next start repairs it, while the
+  live view already works. The last seconds are lost, up to about half a minute.
+- **A clip stays at "saving the clip":** it couldn't be written or checked, so it
+  can't be watched, sent or deleted yet. The camera tries again every minute. A
+  repair writes a copy of the clip, which needs room on the disk and within the
+  daily limit; until there is, the clip stays as it is.
 - **A clip has disappeared, but its visit is there:** nothing in the file can be
   played. It is kept as `visits/NUMBER/clip.mp4` until the visit is deleted.
 - **All passwords are forgotten:** `sudo coral-cam-user NAME` sets a new one.
@@ -128,6 +131,16 @@ of `journalctl -u coral-security-cam` tell what is wrong.
       sudo mv /var/lib/coral-security-cam/users.json ~/users.json.damaged
       sudo coral-cam-user NAME
       sudo systemctl start coral-security-cam    # in case it had given up
+
+## Known limits
+
+- Damage inside the picture data of a clip isn't noticed, only damage to its
+  structure. Such a clip may show errors while it plays.
+- After a power cut, the count of written video can be too low by the last two
+  seconds or so of video.
+- An email can come twice in the case described under "Email alerts".
+- Going back to a version from before visits had their own numbers shows wrong times
+  for newer visits.
 
 ## Checks
 
