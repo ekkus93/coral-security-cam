@@ -98,18 +98,28 @@ stored unencrypted on the board, so a separate Gmail account is safer.
 Without a connection, emails wait for up to two days. A waiting email is cancelled
 for good if the sender or recipients change, alerts or that kind of alert are
 switched off, or its visit is deleted. Correcting the app password keeps it.
-This works until the moment when the camera begins to hand the message to Gmail;
-one that is on its way can't be stopped, but isn't tried again either.
+If one of its emails is just being sent, the change or deletion waits until that is
+over: usually a few seconds, but longer on a bad connection. That email may still
+arrive, but nothing is sent after the change is confirmed.
 
 A clip is only sent once it is safely stored. If the camera stopped before that,
 the next start repairs and sends it, up to two days after the visit began. After
 Gmail has taken an email, the camera notes that on its disk, and tries until it
 works. If the camera loses power, or stops, before then, that email may come twice.
+An alert that can't be stored is kept in memory and tried again every 20 seconds.
 An email isn't sent at all while that can't be noted, as on a read-only disk. If its
-visit can't be read for a while, it is tried again for two days.
+visit can't be read for a while, or doesn't fit the email, it is tried again for two
+days. Pictures and clips are only sent if they are the visit's own files, not links.
 
 If the settings were changed in another tab meanwhile, saving is refused, so that
 an old page can't bring back a recipient who was removed.
+
+### When saving is uncertain
+
+Sometimes a disk takes a change, but can't promise that it survives a power cut. The
+website says so, and the change is in effect. Until the camera has saved it for good,
+which it tries every minute, uncertain settings stop recording, uncertain email
+settings stop emails, and a password can't be changed again.
 
 ## If something goes wrong
 
@@ -124,6 +134,12 @@ of `journalctl -u coral-security-cam` tell what is wrong.
   daily limit; until there is, the clip stays as it is.
 - **A clip has disappeared, but its visit is there:** nothing in the file can be
   played. It is kept as `visits/NUMBER/clip.mp4` until the visit is deleted.
+- **A visit is missing after a start:** its files couldn't be read. Nothing of it is
+  deleted, and the camera tries again every minute.
+- **No visits are recorded, and the messages mention `next-id`:** both files with the
+  next visit number are damaged. Restore one of them from a backup. If you have none,
+  delete both `visits/next-id` and `visits/next-id-2`; numbers then start at a random
+  place.
 - **All passwords are forgotten:** `sudo coral-cam-user NAME` sets a new one.
 - **"users.json is damaged":** the camera doesn't start and leaves the file alone.
   Move it away, then create a login again:
@@ -135,10 +151,18 @@ of `journalctl -u coral-security-cam` tell what is wrong.
 ## Known limits
 
 - Damage inside the picture data of a clip isn't noticed, only damage to its
-  structure. Such a clip may show errors while it plays.
+  structure and to the start of each picture. Such a clip may show errors while it
+  plays. If several lengths in the last two seconds are damaged so that they still
+  agree, that looks like a power cut, and the repair drops those seconds.
+- Another recording that is copied over a visit's file by hand can't be recognized.
+- If the disk fails, alerts that couldn't be stored are lost when the camera stops.
 - After a power cut, the count of written video can be too low by the last two
   seconds or so of video.
 - An email can come twice in the case described under "Email alerts".
+- A visit number could only come twice if an old backup of the `visits` directory is
+  restored, or both files with the next number are lost.
+- Going back to an older version needs a backup of its `visits/usage.log`, as it can't
+  read the new one, and would count too little for a day.
 - Going back to a version from before visits had their own numbers shows wrong times
   for newer visits.
 
