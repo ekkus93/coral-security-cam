@@ -1243,10 +1243,34 @@ mod tests {
     }
 
     /// Needs a small file system of its own; see scripts/test-full-disk.sh.
+    const SMALL_DISK: u64 = 8 << 20;
+
+    /// Whether this is a file system of its own, in memory and of the expected
+    /// size. Anything else must not be filled.
+    fn is_small_disk(dir: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let device = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+        let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: statfs fills the struct on success; the path is a C string.
+        let fs = unsafe {
+            let mut s: libc::statfs = std::mem::zeroed();
+            if libc::statfs(path.as_ptr(), &mut s) != 0 { return false }
+            s
+        };
+        dir.is_absolute() && dir.parent().is_some_and(|p| device(p) != device(dir))
+            && fs.f_type as i64 == 0x0102_1994 && fs.f_blocks as u64 * fs.f_bsize as u64 == SMALL_DISK
+    }
+
+    #[test]
+    fn only_fills_the_small_disk() {
+        for dir in [&*crate::test_dir(), "/dev/shm".as_ref(), "/".as_ref(), "/proc".as_ref(), "/not/there".as_ref()] { assert!(!is_small_disk(dir), "{}", dir.display()) }
+    }
+
     #[test]
     #[ignore]
     fn works_on_a_full_disk() {
         let data = PathBuf::from(std::env::var("SMALL_DISK").expect("SMALL_DISK isn't set"));
+        assert!(is_small_disk(&data), "{} isn't the disk made by scripts/test-full-disk.sh", data.display());
         // pretends to have space, so that writing itself fails
         let open = || { let mut a = App::open(data.clone()).unwrap(); a.store = Store::with_free(&data.join("visits"), Box::new(|_| Ok(1 << 40))).unwrap(); a };
         let record = |app: &App, id: i64, chunks: usize| {
@@ -1273,7 +1297,10 @@ mod tests {
         // not one byte left
         let filler = data.join("filler");
         let mut f = std::fs::File::create(&filler).unwrap();
-        for size in [1 << 16, 1] { while std::io::Write::write(&mut f, &vec![0; size]).is_ok() {} }
+        let mut left = SMALL_DISK;
+        for size in [1 << 16, 1] {
+            while let Ok(n) = std::io::Write::write(&mut f, &vec![0; size]) { left = left.checked_sub(n as u64).expect("more than fits on the disk") }
+        }
         std::fs::remove_file(data.join("visits/check")).unwrap_err();
 
         let app = App::open(data.clone()).unwrap();

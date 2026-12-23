@@ -134,4 +134,5 @@ of `journalctl -u coral-security-cam` tell what is wrong.
     cargo clippy --locked --all-targets
     (cd web && npm test)
     python3 tools/test_score_models.py
+    python3 tools/test_full_disk_guard.py
     scripts/test-full-disk.sh                  # on a small file system in memory
