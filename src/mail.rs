@@ -115,6 +115,8 @@ struct Job {
 /// What emails need to know about their visit.
 #[derive(Deserialize)]
 struct Parent {
+    /// Must fit the directory, see `parent`.
+    id: i64,
     #[serde(default)]
     key: u32,
     end: Option<i64>,
@@ -348,10 +350,20 @@ impl Mail {
     fn parent(&self, visit: i64) -> Result<Option<Parent>> {
         let file = self.dir(visit).join("visit.json");
         match fs::read(&file) {
-            Ok(b) => Ok(Some(serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))?)),
+            Ok(b) => {
+                let p: Parent = serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))?;
+                if p.id != visit { return Err(format!("{} is about visit {}", file.display(), p.id).into()) }
+                Ok(Some(p))
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("{}: {e}", file.display()).into()),
         }
+    }
+
+    /// Whether this is the directory of a visit, or what is left of a deleted
+    /// one, and not a link to another place.
+    fn is_visit(&self, visit: i64) -> bool {
+        fs::symlink_metadata(self.dir(visit)).is_ok_and(|m| m.is_dir()) && self.parent(visit).is_ok()
     }
 
     /// A job may be sent if it wasn't sent yet, still goes to the same people,
@@ -407,7 +419,7 @@ impl Mail {
         }
         s.done.remove(&file);
         // the next start removes it otherwise
-        if let Kind::More(_) = j.kind { let _ = remove(&self.dir(j.visit).join(more_picture(j.at))); }
+        if let Kind::More(_) = j.kind && self.is_visit(j.visit) { let _ = remove(&self.dir(j.visit).join(more_picture(j.at))); }
     }
 
     /// Removes jobs that were sent or may no longer be. Returns the others,
@@ -434,6 +446,8 @@ impl Mail {
         // pictures whose email was sent or never queued
         let needed: Vec<_> = left.jobs.iter().map(|j| self.dir(j.visit).join(more_picture(j.at))).collect();
         for visit in fs::read_dir(self.data.join("visits")).into_iter().flatten().flatten().filter(|_| left.unreadable.is_none()) {
+            let name = visit.file_name().to_string_lossy().into_owned();
+            if !name.parse().is_ok_and(|id: i64| id.to_string() == name && self.is_visit(id)) { continue }
             for f in fs::read_dir(visit.path()).into_iter().flatten().flatten() {
                 let ours = is_more_picture(&f.file_name().to_string_lossy()) && f.file_type().is_ok_and(|t| t.is_file());
                 if ours && !needed.contains(&f.path()) && let Err(e) = remove(&f.path()) { eprintln!("email: can't remove {}: {e}", f.path().display()) }
@@ -690,7 +704,7 @@ mod tests {
         let dir = data.join("visits").join(id.to_string());
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("snapshot.jpg"), b"jpeg").unwrap();
-        fs::write(dir.join("visit.json"), b"{}").unwrap();
+        fs::write(dir.join("visit.json"), format!(r#"{{"id":{id},"end":null,"people":1,"clip_seconds":null}}"#)).unwrap();
     }
     fn kinds(m: &Mail) -> Vec<Kind> {
         let s = m.state.lock().unwrap();
@@ -1140,7 +1154,7 @@ mod tests {
         three(&m, &data);
         clip(&m.dir(T).join("clip.mp4"));
         // deleted and forgotten, then another one with the same start
-        fs::write(m.dir(T).join("visit.json"), br#"{"key":7}"#).unwrap();
+        fs::write(m.dir(T).join("visit.json"), format!(r#"{{"id":{T},"key":7}}"#)).unwrap();
         assert!(!m.send_next(T + 70_000).unwrap() && files(&m) == 0);
         m.more(T, T + 60_000, 2, b"second").unwrap();
         assert!(m.send_next(T + 70_000).unwrap() && sent.lock().unwrap().len() == 1);
@@ -1165,7 +1179,7 @@ mod tests {
         m.arrived(T).unwrap();
         m.clip_ready(T).unwrap();
         assert!(m.send_next(T + 20_000).unwrap());
-        let state = |s: &str| fs::write(m.dir(T).join("visit.json"), s).unwrap();
+        let state = |s: &str| fs::write(m.dir(T).join("visit.json"), s.replace("{", &format!(r#"{{"id":{T},"#))).unwrap();
         state(r#"{"end":9,"saving":true}"#);
         assert!(!m.send_next(T + 20_000).unwrap() && files(&m) == 1);
         state(r#"{"end":9,"saving":false,"clip_seconds":0.1}"#);
@@ -1207,6 +1221,25 @@ mod tests {
     }
 
     #[test]
+    fn a_visit_in_the_wrong_place_gets_no_emails() {
+        let (m, sent, data) = mail("mail-test-23", vec![]);
+        m.save(Config { gap: 0, ..config() }).unwrap();
+        three(&m, &data);
+        let file = m.dir(T).join("visit.json");
+        let good = fs::read_to_string(&file).unwrap();
+        for bad in [good.replace(&T.to_string(), &(T + 1).to_string()), good.replace("\"id\"", "\"was\"")] {
+            assert!(bad != good);
+            fs::write(&file, &bad).unwrap();
+            assert!(m.send_next(T + 70_000).is_err(), "it is reported");
+            let m = Mail::with_sender(&data, Box::new(|_, _, _| panic!("sent"))).unwrap();
+            assert!(m.send_next(T + 70_000).is_err() && files(&m) == 3 && m.dir(T).join(more_picture(T + 60_000)).exists());
+        }
+        fs::write(&file, &good).unwrap();
+        while m.send_next(T + 70_000).unwrap() {}
+        assert!(!sent.lock().unwrap().is_empty() && files(&m) == 0);
+    }
+
+    #[test]
     fn only_tidies_its_own_pictures() {
         let (m, _, data) = mail("mail-test-22", vec![]);
         m.save(config()).unwrap();
@@ -1221,8 +1254,27 @@ mod tests {
         let m = Mail::with_sender(&data, m.send).unwrap();
         assert_eq!(there(&["more-5.jpg", "more-6.tmp"]), 2, "may belong to the email that can't be read");
         mode(&job, 0o600);
-        let _m = Mail::with_sender(&data, m.send).unwrap();
+        // places that aren't visits, or can't be told to be
+        let (visits, other) = (data.join("visits"), data.join("other"));
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("visit.json"), r#"{"id":5}"#).unwrap();
+        for (name, json) in [("notes", Some(r#"{"id":5}"#)), ("007", Some(r#"{"id":7}"#)), ("8", Some(r#"{"id":9}"#)), ("10", Some("damaged")), ("11", Some(r#"{"key":1}"#))] {
+            fs::create_dir(visits.join(name)).unwrap();
+            if let Some(json) = json { fs::write(visits.join(name).join("visit.json"), json).unwrap() }
+            fs::write(visits.join(name).join("more-5.jpg"), b"x").unwrap();
+        }
+        fs::write(other.join("more-5.jpg"), b"x").unwrap();
+        std::os::unix::fs::symlink(&other, visits.join("5")).unwrap();
+        let m = Mail::with_sender(&data, m.send).unwrap();
         assert_eq!(there(&["more-5.jpg", "more-6.tmp"]), 0);
+        for name in ["notes", "007", "8", "10", "11", "5"] { assert!(visits.join(name).join("more-5.jpg").exists(), "{name}") }
+        // the visit's directory is replaced by a link before its email is dropped
+        fs::rename(&dir, data.join("moved")).unwrap();
+        std::os::unix::fs::symlink(data.join("moved"), &dir).unwrap();
+        m.save(Config { enabled: false, ..config() }).unwrap();
+        assert!(files(&m) == 0 && dir.join(more_picture(T + 60_000)).exists());
+        fs::remove_file(&dir).unwrap();
+        fs::rename(data.join("moved"), &dir).unwrap();
         assert_eq!(there(&["more-notes.txt", "more-.jpg", "more-x.tmp", "more-7.jpg.bak", "more-8.jpg", "more-9.jpg", &more_picture(T + 60_000)]), 7);
     }
 
